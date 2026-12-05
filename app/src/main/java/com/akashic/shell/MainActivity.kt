@@ -3,6 +3,7 @@ package com.akashic.shell
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AppOpsManager
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -13,6 +14,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.Process
 import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
@@ -200,9 +202,12 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         .put("connection", ShellStatus.connection.name)
         .put("connectionLabel", ShellStatus.connection.label)
         .put("phoneUseEnabled", prefs.phoneUseEnabled)
+        .put("foregroundControlEnabled", prefs.foregroundControlEnabled)
         .put("phoneConnected", PhoneBridgeController.connected)
         .put("phoneConnectionError", PhoneBridgeController.connectionError ?: "")
         .put("accessibilityEnabled", AkashicAccessibilityService.instance != null)
+        .put("notificationListenerEnabled", notificationListenerEnabled())
+        .put("usageStatsGranted", usageStatsGranted())
         .put("adbHelperActive", ShellHelperHub.shell != null)
         .put("adbHelperStatus", ShellHelperHub.statusText)
         .put("adbPairingBusy", ShellHelperHub.pairingInProgress)
@@ -212,6 +217,20 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         .put("deviceId", PhoneBridgeController.deviceId(this))
         .put("version", BuildInfo.VERSION)
         .toString()
+
+    private fun notificationListenerEnabled(): Boolean {
+        val raw = runCatching {
+            Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+        }.getOrNull().orEmpty()
+        return raw.split(':').any { entry ->
+            entry.startsWith("$packageName/") || entry == "$packageName.AkashicNotificationListenerService"
+        }
+    }
+
+    private fun usageStatsGranted(): Boolean = runCatching {
+        val ops = getSystemService(AppOpsManager::class.java) ?: return false
+        ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName) == AppOpsManager.MODE_ALLOWED
+    }.getOrDefault(false)
 
     // granted：可以通知；prompt：还能弹系统授权框；blocked：只能去系统设置里打开。
     private fun notificationPermission(): String {
@@ -365,6 +384,12 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         refreshPanel()
     }
 
+    override fun setForegroundControl(enable: Boolean) {
+        prefs.setForegroundControlEnabled(enable)
+        PhoneBridgeController.notifyStateChanged()
+        refreshPanel()
+    }
+
     override fun openAccessibilitySettings() {
         if (!launch(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))) {
             launch(Intent(Settings.ACTION_SETTINGS))
@@ -374,6 +399,18 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
     override fun openWirelessDebuggingSettings() {
         Notifications.showPairingPrompt(this)
         if (!launch(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))) {
+            launch(Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+
+    override fun openNotificationListenerSettings() {
+        if (!launch(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))) {
+            launch(Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+
+    override fun openUsageAccessSettings() {
+        if (!launch(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))) {
             launch(Intent(Settings.ACTION_SETTINGS))
         }
     }

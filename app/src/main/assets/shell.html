@@ -77,6 +77,19 @@
   .topbar h1 { margin: 0; font-size: 22px; }
   .step-num { width: 28px; height: 28px; border-radius: 50%; background: var(--soft); color: var(--action);
     display: grid; place-items: center; font-size: 14px; font-weight: 700; flex: none; }
+  .step-num.done { background: var(--ok); color: var(--bg); }
+  .summary-card { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 16px; margin-top: 16px; }
+  .summary-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .summary-title { font-size: 15px; font-weight: 650; }
+  .summary-count { font-size: 13px; font-weight: 600; color: var(--action); flex: none; }
+  .summary-sub { font-size: 13px; color: var(--muted); margin-top: 4px; }
+  .progress-track { height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; margin-top: 12px; }
+  .progress-fill { height: 100%; border-radius: 999px; background: var(--ok); width: 0%; transition: width .25s ease; }
+  .cap-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .cap { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
+  .cap.on { background: var(--soft); color: var(--ok); border-color: transparent; }
+  .pair-row { display: flex; gap: 8px; padding: 0 16px 14px; }
+  .pair-row input[type="text"] { margin: 0; padding: 10px 12px; font-size: 15px; border-radius: 12px; }
   .foot { text-align: center; font-size: 12px; color: var(--muted); margin-top: 28px; }
   .confirm { display: none; padding: 0 16px 16px; }
   .confirm.open { display: block; }
@@ -110,26 +123,69 @@
   </section>
 
   <section data-mode="onboarding">
-    <div class="hero">
-      <h1>及时收到消息</h1>
-      <p class="lead">定时任务、主动消息和耗时较长的回复完成时，Akashic 可在后台提醒你；需要服务器支持通知，且手机能访问服务器。</p>
+    <div class="hero" style="margin-top: 2vh;">
+      <h1>放开手机操控与权限</h1>
+      <p class="lead">按下面顺序开启权限，让 Akashic 同时支持<strong>后台独立虚拟屏（不打扰主屏）</strong>、<strong>亮屏前台操控</strong>、Shell/文件与低功耗事件感知。</p>
     </div>
-    <h2>需要两项授权</h2>
+
+    <div class="summary-card">
+      <div class="summary-top">
+        <div class="summary-title" id="ob-mode-title">待解锁权限</div>
+        <div class="summary-count" id="ob-progress-count">0 / 5</div>
+      </div>
+      <div class="summary-sub" id="ob-mode-sub">开启无障碍即可用前台操控；完成无线调试配对即可解锁后台独立虚拟屏与全部能力。</div>
+      <div class="progress-track"><div class="progress-fill" id="ob-progress-fill"></div></div>
+      <div class="cap-list" id="ob-caps"></div>
+    </div>
+
+    <h2>推荐全部开启（解锁前后台完整能力）</h2>
     <div class="card">
       <div class="row">
-        <div class="step-num">1</div>
-        <div class="text"><div class="title">允许通知</div><div class="sub" id="ob-perm-sub">用于显示新消息提醒</div></div>
+        <div class="step-num" id="ob-n1">1</div>
+        <div class="text"><div class="title">通知权限</div><div class="sub" id="ob-perm-sub">用于消息提醒与接管通知</div></div>
         <button class="small" id="ob-perm" type="button">允许</button>
         <span class="state-ok" id="ob-perm-ok" hidden>已允许</span>
       </div>
       <div class="row">
-        <div class="step-num">2</div>
-        <div class="text"><div class="title">允许后台运行</div><div class="sub">允许后台运行，减少锁屏时的连接中断</div></div>
+        <div class="step-num" id="ob-n2">2</div>
+        <div class="text"><div class="title">允许后台无限制运行</div><div class="sub">关闭电池优化，防止锁屏后长连接中断</div></div>
         <button class="small" id="ob-battery" type="button">允许</button>
         <span class="state-ok" id="ob-battery-ok" hidden>已允许</span>
       </div>
+      <div class="row">
+        <div class="step-num" id="ob-n3">3</div>
+        <div class="text"><div class="title">无障碍服务（解锁前台操控）</div><div class="sub" id="ob-a11y-sub">读控件树、自动点击/输入与截图；开启后立即可在亮屏时操控前台</div></div>
+        <button class="small" id="ob-a11y" type="button">去开启</button>
+        <span class="state-ok" id="ob-a11y-ok" hidden>已开启</span>
+      </div>
+      <div class="row">
+        <div class="step-num" id="ob-n4">4</div>
+        <div class="text">
+          <div class="title">无线调试配对（解锁后台虚拟屏 + 全能力）</div>
+          <div class="sub" id="ob-adb-sub">激活 UID 2000 助手：默认后台虚拟屏不打扰主屏、支持 Shell 与文件收发，并自动补齐无障碍/通知/使用统计权限</div>
+        </div>
+        <button class="small" id="ob-adb-open" type="button">无线调试</button>
+        <span class="state-ok" id="ob-adb-ok" hidden>已激活</span>
+      </div>
+      <div class="pair-row" id="ob-adb-pair-row">
+        <input id="ob-adb-code" type="text" inputmode="numeric" maxlength="6" placeholder="6位配对码" style="flex:1">
+        <input id="ob-adb-port" type="text" inputmode="numeric" maxlength="5" placeholder="端口(可选)" style="width:96px">
+        <button class="small" id="ob-adb-pair" type="button">配对</button>
+      </div>
+      <div class="row">
+        <div class="step-num" id="ob-n5">5</div>
+        <div class="text"><div class="title">通知使用权（低功耗事件感知）</div><div class="sub" id="ob-nl-sub">监听微信、银行、订单与媒体事件（无线调试激活后会自动授予）</div></div>
+        <button class="small" id="ob-nl" type="button">去开启</button>
+        <span class="state-ok" id="ob-nl-ok" hidden>已开启</span>
+      </div>
+      <div class="row">
+        <div class="step-num" id="ob-n6">6</div>
+        <div class="text"><div class="title">使用情况访问权限（应用时长感知）</div><div class="sub" id="ob-usage-sub">统计前台应用使用会话（无线调试激活后会自动授予）</div></div>
+        <button class="small" id="ob-usage" type="button">去开启</button>
+        <span class="state-ok" id="ob-usage-ok" hidden>已开启</span>
+      </div>
     </div>
-    <p class="hint" style="margin: 14px 4px 0">为了保持连接，通知栏会常驻一条“Akashic · 正在接收新消息”。可以在系统设置里把“后台连接”类别静音，不影响消息提醒。</p>
+    <p class="hint" style="margin: 12px 4px 0">无线调试配对技巧：点「无线调试」打开开发者选项 → 开启无线调试 → 点「使用配对码配对」后，直接下拉通知栏输入 6 位码（切回本页会导致配对弹窗失效）。</p>
     <div class="spacer"></div>
     <div class="actions">
       <button id="ob-done" class="primary" type="button">开始使用</button>
@@ -175,13 +231,29 @@
     </div>
 
     <h2>端侧手机控制 (Phone Use)</h2>
+    <div class="summary-card" style="margin-top: 0; margin-bottom: 12px;">
+      <div class="summary-top">
+        <div class="summary-title" id="st-mode-title">能力状态</div>
+        <div class="summary-count" id="st-progress-count">0 / 5</div>
+      </div>
+      <div class="summary-sub" id="st-mode-sub">-</div>
+      <div class="progress-track"><div class="progress-fill" id="st-progress-fill"></div></div>
+      <div class="cap-list" id="st-caps"></div>
+    </div>
     <div class="card">
       <div class="row">
         <div class="text">
-          <div class="title">允许 Akashic 后台操作手机</div>
+          <div class="title">允许 Akashic 操控手机</div>
           <div class="sub" id="st-phone-status"><span class="dot"></span>未连接</div>
         </div>
-        <label class="switch"><input id="st-phone-toggle" type="checkbox" aria-label="允许 Akashic 后台操作手机"><span></span></label>
+        <label class="switch"><input id="st-phone-toggle" type="checkbox" aria-label="允许 Akashic 操控手机"><span></span></label>
+      </div>
+      <div class="row">
+        <div class="text">
+          <div class="title">允许前台主屏操控</div>
+          <div class="sub" id="st-fg-sub">仅亮屏解锁时可用；开启后台虚拟屏时默认走后台，显式传参才操作前台；未开启虚拟屏时自动走前台</div>
+        </div>
+        <label class="switch"><input id="st-fg-toggle" type="checkbox" aria-label="允许前台主屏操控"><span></span></label>
       </div>
       <div class="row">
         <div class="text"><div class="title">无障碍读屏与手势辅助</div><div class="sub" id="st-a11y-sub">-</div></div>
@@ -198,6 +270,14 @@
         <input id="st-adb-code" type="text" inputmode="numeric" maxlength="6" placeholder="6位配对码" style="margin:0;flex:1;padding:10px 12px;font-size:15px">
         <input id="st-adb-port" type="text" inputmode="numeric" maxlength="5" placeholder="端口(可选)" style="margin:0;width:96px;padding:10px 12px;font-size:15px">
         <button class="small" id="st-adb-pair" type="button">配对</button>
+      </div>
+      <div class="row">
+        <div class="text"><div class="title">通知使用权（事件监听）</div><div class="sub" id="st-nl-sub">-</div></div>
+        <button class="small" id="st-nl" type="button">去开启</button>
+      </div>
+      <div class="row">
+        <div class="text"><div class="title">使用情况访问权限</div><div class="sub" id="st-usage-sub">-</div></div>
+        <button class="small" id="st-usage" type="button">去开启</button>
       </div>
       <div class="row">
         <div class="text">
@@ -269,19 +349,112 @@
     show($("setup-cancel"), !!state.hasServer);
   }
 
+  function capabilitySummary() {
+    var permOk = state.permission === "granted";
+    var batOk = !!state.batteryUnrestricted;
+    var a11yOk = !!state.accessibilityEnabled;
+    var adbOk = !!state.adbHelperActive;
+    var nlOk = !!state.notificationListenerEnabled;
+    var usageOk = !!state.usageStatsGranted;
+    var fgAllowed = state.foregroundControlEnabled !== false;
+    var fgReady = a11yOk && fgAllowed;
+    var bgReady = adbOk && a11yOk;
+    var done = (permOk ? 1 : 0) + (batOk ? 1 : 0) + (a11yOk ? 1 : 0) + (adbOk ? 1 : 0) + (nlOk ? 1 : 0) + (usageOk ? 1 : 0);
+    var title, sub;
+    if (bgReady && fgReady) {
+      title = done === 6 ? "全能力就绪（后台虚拟屏 + 前台主屏）" : "双模操控就绪（默认后台 · 可切前台）";
+      sub = "默认在后台独立虚拟屏执行不打扰主屏；需要时显式传 display=\"foreground\" 即可操控亮屏主屏。";
+    } else if (bgReady) {
+      title = "后台虚拟屏已就绪（前台操控已关闭）";
+      sub = "当前仅允许后台虚拟屏操控；打开「允许前台主屏操控」即可解锁双模。";
+    } else if (fgReady) {
+      title = "前台操控已就绪（未开启后台虚拟屏）";
+      sub = "未配对无线调试助手时将自动使用亮屏前台操控；完成无线调试配对即可升级后台虚拟屏 + Shell/文件。";
+    } else if (adbOk && !a11yOk) {
+      title = "助手已激活，请确认无障碍服务";
+      sub = "开启无障碍服务后即可读取控件树并解锁前后台操控。";
+    } else {
+      title = "待开启操控权限";
+      sub = "先开启无障碍即可解锁亮屏前台操控；完成无线调试配对可一次解锁后台虚拟屏、Shell 与事件感知。";
+    }
+    var caps = [
+      { label: "后台虚拟屏", on: bgReady },
+      { label: "前台主屏", on: fgReady },
+      { label: "Shell 与文件", on: adbOk },
+      { label: "事件感知", on: nlOk && usageOk }
+    ];
+    return { done: done, total: 6, title: title, sub: sub, caps: caps, permOk: permOk, batOk: batOk, a11yOk: a11yOk, adbOk: adbOk, nlOk: nlOk, usageOk: usageOk };
+  }
+
+  function renderCaps(prefix, sum) {
+    $(prefix + "-mode-title").textContent = sum.title;
+    $(prefix + "-mode-sub").textContent = sum.sub;
+    $(prefix + "-progress-count").textContent = sum.done + " / " + sum.total;
+    $(prefix + "-progress-fill").style.width = Math.round((sum.done / sum.total) * 100) + "%";
+    var box = $(prefix + "-caps");
+    box.innerHTML = "";
+    sum.caps.forEach(function (item) {
+      var chip = document.createElement("span");
+      chip.className = "cap" + (item.on ? " on" : "");
+      chip.textContent = (item.on ? "✓ " : "○ ") + item.label;
+      box.appendChild(chip);
+    });
+  }
+
   function renderOnboarding() {
-    var granted = state.permission === "granted";
-    show($("ob-perm"), !granted);
-    show($("ob-perm-ok"), granted);
+    var sum = capabilitySummary();
+    renderCaps("ob", sum);
+    $("ob-n1").className = "step-num" + (sum.permOk ? " done" : "");
+    $("ob-n2").className = "step-num" + (sum.batOk ? " done" : "");
+    $("ob-n3").className = "step-num" + (sum.a11yOk ? " done" : "");
+    $("ob-n4").className = "step-num" + (sum.adbOk ? " done" : "");
+    $("ob-n5").className = "step-num" + (sum.nlOk ? " done" : "");
+    $("ob-n6").className = "step-num" + (sum.usageOk ? " done" : "");
+
+    show($("ob-perm"), !sum.permOk);
+    show($("ob-perm-ok"), sum.permOk);
     $("ob-perm").textContent = state.permission === "blocked" ? "去设置" : "允许";
-    $("ob-perm-sub").textContent = state.permission === "blocked" ? "通知已在系统中关闭，需要去设置打开" : "用于显示新消息提醒";
-    show($("ob-battery"), !state.batteryUnrestricted);
-    show($("ob-battery-ok"), !!state.batteryUnrestricted);
-    $("ob-done").textContent = granted ? "开始使用" : "先不接收通知，开始使用";
-    show($("ob-skip"), granted);
+    $("ob-perm-sub").textContent = state.permission === "blocked" ? "通知已在系统中关闭，需要去设置打开" : "用于消息提醒与接管通知";
+
+    show($("ob-battery"), !sum.batOk);
+    show($("ob-battery-ok"), sum.batOk);
+
+    show($("ob-a11y"), !sum.a11yOk);
+    show($("ob-a11y-ok"), sum.a11yOk);
+    $("ob-a11y-sub").textContent = sum.a11yOk
+      ? "已开启：支持亮屏前台操控、读屏控件树与自动输入"
+      : "读控件树、自动点击/输入与截图；开启后立即可在亮屏时操控前台";
+
+    show($("ob-adb-open"), !sum.adbOk);
+    show($("ob-adb-ok"), sum.adbOk);
+    show($("ob-adb-pair-row"), !sum.adbOk);
+    $("ob-adb-sub").textContent = sum.adbOk
+      ? "UID 2000 助手已激活：后台独立虚拟屏、Shell 与文件能力全部就绪"
+      : (state.adbHelperStatus || "激活 UID 2000 助手：默认后台虚拟屏不打扰主屏、支持 Shell 与文件收发，并自动补齐无障碍/通知/使用统计权限");
+    $("ob-adb-pair").disabled = !!state.adbPairingBusy;
+    $("ob-adb-pair").textContent = state.adbPairingBusy ? "配对中…" : "配对";
+
+    show($("ob-nl"), !sum.nlOk);
+    show($("ob-nl-ok"), sum.nlOk);
+    $("ob-nl-sub").textContent = sum.nlOk
+      ? "已开启：支持微信、银行、订单与媒体低功耗事件感知"
+      : "监听微信、银行、订单与媒体事件（无线调试激活后会自动授予）";
+
+    show($("ob-usage"), !sum.usageOk);
+    show($("ob-usage-ok"), sum.usageOk);
+    $("ob-usage-sub").textContent = sum.usageOk
+      ? "已开启：可统计前台应用使用会话"
+      : "统计前台应用使用会话（无线调试激活后会自动授予）";
+
+    $("ob-done").textContent = sum.done === sum.total
+      ? "全部就绪，开始使用"
+      : (sum.a11yOk || sum.adbOk ? "先用当前能力开始（稍后可在设置补齐）" : "先跳过，开始使用");
+    show($("ob-skip"), sum.done < sum.total);
   }
 
   function renderSettings() {
+    var sum = capabilitySummary();
+    renderCaps("st", sum);
     $("st-server").textContent = state.server || "未设置";
     $("st-auto-connect").checked = !!state.autoConnect;
     var toggle = $("st-toggle");
@@ -304,12 +477,16 @@
     $("st-battery-sub").textContent = state.batteryUnrestricted ? "不受限制，后台连接更稳定" : "受电池优化限制，后台可能断开";
     $("st-battery").textContent = state.batteryUnrestricted ? "管理" : "允许";
     $("st-phone-toggle").checked = !!state.phoneUseEnabled;
+    $("st-fg-toggle").checked = state.foregroundControlEnabled !== false;
     var phoneDot = "dot";
     var phoneLabel = "已关闭";
     if (state.phoneUseEnabled) {
       if (state.phoneConnected) {
         phoneDot += " live";
-        phoneLabel = "已连接 (" + (state.deviceId || "android") + ") · 支持后台虚拟屏与右下角小窗";
+        var modeDesc = state.adbHelperActive
+          ? (state.foregroundControlEnabled !== false ? "默认后台虚拟屏 · 支持前台切换" : "仅后台虚拟屏")
+          : (state.accessibilityEnabled && state.foregroundControlEnabled !== false ? "自动前台操控模式（未配对虚拟屏）" : "待开启无障碍或无线调试");
+        phoneLabel = "已连接 (" + (state.deviceId || "android") + ") · " + modeDesc;
       } else if (state.phoneConnectionError) {
         phoneLabel = state.phoneConnectionError;
       } else {
@@ -321,11 +498,15 @@
     var pMark = document.createElement("span");
     pMark.className = phoneDot;
     $("st-phone-status").append(pMark, document.createTextNode(phoneLabel));
-    $("st-a11y-sub").textContent = state.accessibilityEnabled ? "已开启，可读屏控件树与自动点击输入" : "未开启，开启后可精确读取屏幕节点与手势点击";
+    $("st-a11y-sub").textContent = state.accessibilityEnabled ? "已开启：可读屏控件树、自动点击输入并支持前台操控" : "未开启：开启后立即解锁亮屏前台操控与读屏能力";
     $("st-a11y").textContent = state.accessibilityEnabled ? "管理" : "去开启";
-    $("st-adb-sub").textContent = state.adbHelperStatus || (state.adbHelperActive ? "已激活 UID 2000 后台独立虚拟屏" : "未配对（当前为普通无障碍模式）");
+    $("st-adb-sub").textContent = state.adbHelperStatus || (state.adbHelperActive ? "已激活 UID 2000 后台独立虚拟屏与 Shell/文件能力" : "未配对（当前未启用后台虚拟屏；有无线调试时可解锁后台屏与全能力）");
     $("st-adb-pair").disabled = !!state.adbPairingBusy;
     $("st-adb-pair").textContent = state.adbPairingBusy ? "配对中…" : (state.adbHelperActive ? "已激活" : "配对");
+    $("st-nl-sub").textContent = state.notificationListenerEnabled ? "已开启：可监听通知与媒体事件流" : "未开启：开启后可感知微信、银行与订单通知（无线调试配对会自动授予）";
+    $("st-nl").textContent = state.notificationListenerEnabled ? "管理" : "去开启";
+    $("st-usage-sub").textContent = state.usageStatsGranted ? "已开启：可查询应用使用时长会话" : "未开启：开启后可统计前台应用时长（无线调试配对会自动授予）";
+    $("st-usage").textContent = state.usageStatsGranted ? "管理" : "去开启";
     $("st-nav-assist-toggle").checked = !!state.navHandleAssistEnabled;
     $("st-nav-assist-sub").textContent = state.navHandleAssistStatus || (state.navHandleAssistActive ? "已接管：按住底部横条唤起 Akashic" : "未接管（默认圈定即搜）");
     $("st-version").textContent = state.version || "";
@@ -392,8 +573,15 @@
 
   $("ob-perm").addEventListener("click", function () { shell.requestNotificationPermission(); });
   $("ob-battery").addEventListener("click", function () { shell.requestBatteryExemption(); });
+  $("ob-a11y").addEventListener("click", function () { shell.openAccessibilitySettings(); });
+  $("ob-adb-open").addEventListener("click", function () { shell.openWirelessDebuggingSettings(); });
+  $("ob-adb-pair").addEventListener("click", function () {
+    shell.pairWirelessDebugging($("ob-adb-code").value || "", $("ob-adb-port").value || "");
+  });
+  $("ob-nl").addEventListener("click", function () { shell.openNotificationListenerSettings(); });
+  $("ob-usage").addEventListener("click", function () { shell.openUsageAccessSettings(); });
   $("ob-done").addEventListener("click", function () { shell.finishOnboarding(state.permission === "granted"); });
-  $("ob-skip").addEventListener("click", function () { shell.finishOnboarding(false); });
+  $("ob-skip").addEventListener("click", function () { shell.finishOnboarding(state.permission === "granted" && state.notificationsWanted !== false); });
 
   $("settings-back").addEventListener("click", function () { shell.close(); });
   $("st-change").addEventListener("click", function () { $("address").value = ""; shell.changeServer(); });
@@ -412,8 +600,11 @@
   });
   $("st-battery").addEventListener("click", function () { shell.requestBatteryExemption(); });
   $("st-phone-toggle").addEventListener("change", function (event) { shell.setPhoneUse(event.target.checked); });
+  $("st-fg-toggle").addEventListener("change", function (event) { shell.setForegroundControl(event.target.checked); });
   $("st-a11y").addEventListener("click", function () { shell.openAccessibilitySettings(); });
   $("st-adb-open").addEventListener("click", function () { shell.openWirelessDebuggingSettings(); });
+  $("st-nl").addEventListener("click", function () { shell.openNotificationListenerSettings(); });
+  $("st-usage").addEventListener("click", function () { shell.openUsageAccessSettings(); });
   $("st-nav-assist-toggle").addEventListener("change", function (e) { shell.setNavHandleAssist(!!e.target.checked); });
   $("st-assistant-open").addEventListener("click", function () { shell.openAssistantSettings(); });
   $("st-adb-pair").addEventListener("click", function () {

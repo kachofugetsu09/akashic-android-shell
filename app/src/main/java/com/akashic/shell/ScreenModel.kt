@@ -39,10 +39,9 @@ data class ScreenSelector(val text: String?, val exact: Boolean, val resourceId:
  * AccessibilityNodeInfo 的 equals 由窗口与源节点 id 决定；再以角色、resource-id 与名称为指纹，
  * 列表项被回收复用、内容变了就换新编号。编号单调递增从不复用，旧编号不会误指新控件。
  */
-class RefRegistry {
+class RefRegistry(private val counter: java.util.concurrent.atomic.AtomicInteger = java.util.concurrent.atomic.AtomicInteger(1)) {
     private var known = HashMap<AccessibilityNodeInfo, Pair<Int, String>>()
     private var pass: HashMap<AccessibilityNodeInfo, Pair<Int, String>>? = null
-    private var nextRef = 1
 
     @Synchronized
     fun begin() {
@@ -52,7 +51,7 @@ class RefRegistry {
     @Synchronized
     fun assign(node: AccessibilityNodeInfo, fingerprint: String): Int {
         val previous = known[node]
-        val ref = if (previous != null && previous.second == fingerprint) previous.first else nextRef++
+        val ref = if (previous != null && previous.second == fingerprint) previous.first else counter.getAndIncrement()
         pass?.put(node, ref to fingerprint)
         return ref
     }
