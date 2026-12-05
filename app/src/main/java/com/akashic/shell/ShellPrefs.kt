@@ -14,6 +14,7 @@ class ShellPrefs(context: Context) {
     val notificationsWanted: Boolean get() = prefs.getBoolean(KEY_WANTED, false)
     val notificationAsked: Boolean get() = prefs.getBoolean(KEY_ASKED, false)
     val phoneUseEnabled: Boolean get() = prefs.getBoolean(KEY_PHONE_USE, true)
+    val foregroundControlEnabled: Boolean get() = prefs.getBoolean(KEY_FOREGROUND_CONTROL, true)
     val adbPaired: Boolean get() = prefs.getBoolean(KEY_ADB_PAIRED, false)
     val lastAdbConnectPort: Int get() = prefs.getInt(KEY_ADB_PORT, 0)
     val navHandleAssistEnabled: Boolean get() = prefs.getBoolean(KEY_NAV_HANDLE_ASSIST, false)
@@ -59,6 +60,10 @@ class ShellPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_PHONE_USE, enabled).apply()
     }
 
+    fun setForegroundControlEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FOREGROUND_CONTROL, enabled).apply()
+    }
+
     fun setAdbPaired(paired: Boolean) {
         prefs.edit().putBoolean(KEY_ADB_PAIRED, paired).apply()
     }
@@ -83,6 +88,7 @@ class ShellPrefs(context: Context) {
         const val KEY_WANTED = "notifications_wanted"
         const val KEY_ASKED = "notification_asked"
         const val KEY_PHONE_USE = "phone_use_enabled"
+        const val KEY_FOREGROUND_CONTROL = "foreground_control_enabled"
         const val KEY_ADB_PAIRED = "adb_paired"
         const val KEY_ADB_PORT = "adb_connect_port"
         const val KEY_NAV_HANDLE_ASSIST = "nav_handle_assist_enabled"

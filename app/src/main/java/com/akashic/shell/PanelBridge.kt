@@ -20,8 +20,11 @@ interface PanelHost {
     fun finishOnboarding(enable: Boolean)
     fun setNotifications(enable: Boolean)
     fun setPhoneUse(enable: Boolean)
+    fun setForegroundControl(enable: Boolean)
     fun openAccessibilitySettings()
     fun openWirelessDebuggingSettings()
+    fun openNotificationListenerSettings()
+    fun openUsageAccessSettings()
     fun pairWirelessDebugging(code: String, portText: String)
     fun setNavHandleAssist(enable: Boolean)
     fun openAssistantSettings()
@@ -45,8 +48,11 @@ class PanelBridge(private val host: PanelHost) {
     @JavascriptInterface fun finishOnboarding(enable: Boolean) = post { host.finishOnboarding(enable) }
     @JavascriptInterface fun setNotifications(enable: Boolean) = post { host.setNotifications(enable) }
     @JavascriptInterface fun setPhoneUse(enable: Boolean) = post { host.setPhoneUse(enable) }
+    @JavascriptInterface fun setForegroundControl(enable: Boolean) = post { host.setForegroundControl(enable) }
     @JavascriptInterface fun openAccessibilitySettings() = post { host.openAccessibilitySettings() }
     @JavascriptInterface fun openWirelessDebuggingSettings() = post { host.openWirelessDebuggingSettings() }
+    @JavascriptInterface fun openNotificationListenerSettings() = post { host.openNotificationListenerSettings() }
+    @JavascriptInterface fun openUsageAccessSettings() = post { host.openUsageAccessSettings() }
     @JavascriptInterface fun pairWirelessDebugging(code: String, portText: String) = post { host.pairWirelessDebugging(code, portText) }
     @JavascriptInterface fun setNavHandleAssist(enable: Boolean) = post { host.setNavHandleAssist(enable) }
     @JavascriptInterface fun openAssistantSettings() = post { host.openAssistantSettings() }

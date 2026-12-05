@@ -285,6 +285,17 @@ class AkashicShellService(private val allowedUid: Int) : IAkashicShell.Stub() {
     override fun startIntent(displayId: Int, intent: Intent): Int = synchronized(lifecycle) { startIntentLocked(displayId, intent) }
 
     private fun startIntentLocked(displayId: Int, intent: Intent): Int {
+        if (displayId == Display.DEFAULT_DISPLAY) {
+            context.packageManager.resolveActivity(intent, 0)?.activityInfo ?: return 2
+            val launch = Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY)
+            val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
+            val result = start.invoke(
+                taskManager, null, ShellContext.SHELL_PACKAGE, null, launch, launch.resolveTypeIfNeeded(context.contentResolver), null, null,
+                0, 0, null, options.toBundle(), -2,
+            ) as Int
+            return if (result in 0..99) 0 else 3
+        }
         if (synchronized(displays) { displayId !in displays }) return 3
         // 1. 解析实际 Activity，并查询实时任务归属，不能用包名的第一个任务代替 owner。
         val info = context.packageManager.resolveActivity(intent, 0)?.activityInfo ?: return 2
@@ -412,9 +423,13 @@ class AkashicShellService(private val allowedUid: Int) : IAkashicShell.Stub() {
     override fun topActivity(displayId: Int): String? = try {
         val dispField = taskInfoClass.getField("displayId")
         val topField = taskInfoClass.getField("topActivity")
-        allTasks().firstOrNull { dispField.getInt(it) == displayId }?.let {
-            (topField.get(it) as? ComponentName)?.flattenToShortString()
+        val onDisplay = allTasks().filter { dispField.getInt(it) == displayId }
+        val chosen = if (displayId == Display.DEFAULT_DISPLAY) {
+            onDisplay.firstOrNull { isTaskVisible(it) && topField.get(it) != null } ?: onDisplay.firstOrNull()
+        } else {
+            onDisplay.firstOrNull()
         }
+        chosen?.let { (topField.get(it) as? ComponentName)?.flattenToShortString() }
     } catch (_: Throwable) {
         null
     }
@@ -429,6 +444,7 @@ class AkashicShellService(private val allowedUid: Int) : IAkashicShell.Stub() {
     }
 
     override fun injectTap(displayId: Int, x: Int, y: Int): Boolean {
+        if (displayId > Display.DEFAULT_DISPLAY && synchronized(displays) { displayId !in displays }) return false
         val now = SystemClock.uptimeMillis()
         val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x.toFloat(), y.toFloat(), 0)
         val up = MotionEvent.obtain(now, now + 50L, MotionEvent.ACTION_UP, x.toFloat(), y.toFloat(), 0)
@@ -448,6 +464,7 @@ class AkashicShellService(private val allowedUid: Int) : IAkashicShell.Stub() {
     }
 
     override fun injectSwipe(displayId: Int, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): Boolean {
+        if (displayId > Display.DEFAULT_DISPLAY && synchronized(displays) { displayId !in displays }) return false
         val steps = (durationMs / 16).coerceIn(4, 60)
         val start = SystemClock.uptimeMillis()
         fun obtain(step: Int, action: Int): MotionEvent {
@@ -471,6 +488,7 @@ class AkashicShellService(private val allowedUid: Int) : IAkashicShell.Stub() {
     }
 
     override fun injectKey(displayId: Int, keyCode: Int): Boolean {
+        if (displayId > Display.DEFAULT_DISPLAY && synchronized(displays) { displayId !in displays }) return false
         val now = SystemClock.uptimeMillis()
         val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD)
         val up = KeyEvent.changeAction(down, KeyEvent.ACTION_UP)

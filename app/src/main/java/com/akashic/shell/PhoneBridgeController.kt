@@ -1,5 +1,6 @@
 package com.akashic.shell
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -47,10 +48,22 @@ object PhoneBridgeController {
     private const val SPARSE_TREE_NAMES = 3
     private val BACKOFF_MS = longArrayOf(1_000, 2_000, 5_000, 10_000, 30_000)
 
+    private enum class DisplayRequestMode {
+        AUTO,
+        BACKGROUND,
+        FOREGROUND,
+    }
+
+    private enum class DisplayTarget(val wire: String) {
+        BACKGROUND("background"),
+        FOREGROUND("foreground"),
+    }
+
     private enum class PhoneAction {
         LAUNCH_APP, TAP, TYPE_TEXT, CLEAR_TEXT, SCROLL, SWIPE, BACK, PRESS_KEY,
         OPEN_LINK, SHARE_TEXT, HAND_TO_USER, RESUME_FROM_USER, WAIT,
     }
+    private val FOREGROUND_SYSTEM_KEYS = setOf("BACK", "HOME", "RECENTS", "NOTIFICATIONS", "QUICK_SETTINGS")
     private val NO_CHANGE_SCREENSHOT = setOf(PhoneAction.TAP, PhoneAction.SWIPE, PhoneAction.SCROLL, PhoneAction.BACK, PhoneAction.PRESS_KEY)
 
     private data class ConnectionOwner(val server: String, val connectionId: String)
@@ -89,10 +102,15 @@ object PhoneBridgeController {
     private val activePackages = LinkedHashSet<String>()
     private data class CapturedScreen(val json: JSONObject, val elements: Map<Int, ScreenElement>)
     private enum class TargetUse { TAP, EDIT, SCROLL }
-    private val refRegistry = RefRegistry()
+    private val refCounter = java.util.concurrent.atomic.AtomicInteger(1)
+    private val bgRefRegistry = RefRegistry(refCounter)
+    private val fgRefRegistry = RefRegistry(refCounter)
 
-    // 发布给插件过的编号；Shell 重启后为空，旧对话里的裸编号不会被新控件重新获得含义。
-    private val publishedRefs: MutableSet<Int> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    // 发布给插件过的编号 -> 所属 displayId；Shell 重启后为空，旧对话里的裸编号不会跨屏串台。
+    private val publishedRefs = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+    @Volatile private var foregroundInterrupted: Boolean = false
+    @Volatile private var fgRequiredScreenshotUptimeMs: Long = 0L
+    @Volatile private var backgroundTouchedSinceFinish: Boolean = false
     @Volatile private var displayGeneration = Any()
     // 虚拟屏最新一帧（行宽含 stride 填充）；截图按需编码，不在每帧上编码整屏 PNG。
     private val frameLock = Any()
@@ -140,12 +158,35 @@ object PhoneBridgeController {
     @Synchronized
     fun stop() {
         runToken = null
+        activeOwner = null
         activeConnection?.disconnect()
         synchronized(wake) { (wake as Object).notifyAll() }
-        releaseVirtualDisplay()
-        activeOwner = null
+        AkashicAccessibilityService.instance?.hideForegroundBanner()
+        foregroundInterrupted = false
+        fgRefRegistry.forgetNodes()
+        publishedRefs.clear()
         updatePip(PipMode.HIDDEN, "已关闭", null)
         ShellStatus.notifyChanged()
+        // 避免在主线程同步等待 effectLock 或执行 Binder 释放；放后台线程按序回收虚拟屏。
+        Thread({
+            effectLock.lock()
+            try {
+                if (runToken == null) {
+                    releaseVirtualDisplay()
+                }
+            } finally {
+                effectLock.unlock()
+            }
+        }, "AkashicPhoneStopCleanup").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** 用户点击前台悬浮条的「停止」按钮时立即中断当前前台操控流程。 */
+    fun interruptForeground() {
+        foregroundInterrupted = true
+        AkashicAccessibilityService.instance?.hideForegroundBanner()
     }
 
     fun deviceId(context: Context): String {
@@ -353,12 +394,114 @@ object PhoneBridgeController {
             displayThread = null
             displayHandler = null
             activePackages.clear()
-            refRegistry.forgetNodes()
-            publishedRefs.clear()
+            bgRefRegistry.forgetNodes()
+            publishedRefs.entries.removeIf { it.value > Display.DEFAULT_DISPLAY }
+            backgroundTouchedSinceFinish = false
             displayGeneration = Any()
             takeoverReason = null
             handedTaskId = null
             finalPreview
+        }
+    }
+
+    private fun refRegistryFor(displayId: Int): RefRegistry =
+        if (displayId == Display.DEFAULT_DISPLAY) fgRefRegistry else bgRefRegistry
+
+    private fun isVirtualDisplayCapable(): Boolean {
+        val sh = ShellHelperHub.shell ?: return false
+        return runCatching { sh.asBinder().isBinderAlive }.getOrDefault(false)
+    }
+
+    private fun isMainDisplayOn(context: Context): Boolean {
+        val display = context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+        if (display != null) {
+            return display.state == Display.STATE_ON
+        }
+        return context.getSystemService(PowerManager::class.java)?.isInteractive == true
+    }
+
+    private fun isMainKeyguardLocked(context: Context): Boolean =
+        context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+
+    private fun parseDisplayRequest(payload: JSONObject): DisplayRequestMode {
+        val raw = payload.optString("display", "auto").trim().lowercase().ifEmpty { "auto" }
+        return when (raw) {
+            "background" -> DisplayRequestMode.BACKGROUND
+            "foreground" -> DisplayRequestMode.FOREGROUND
+            "auto" -> DisplayRequestMode.AUTO
+            else -> error("未知目标屏幕 display=$raw，仅支持 auto、background 或 foreground")
+        }
+    }
+
+    private fun ensureForegroundReady(context: Context, requireUnlocked: Boolean): Int {
+        val prefs = ShellPrefs(context)
+        check(prefs.foregroundControlEnabled) {
+            "PHONE_FOREGROUND_DISABLED: 手机端已关闭前台操控，请在 Akashic Shell 设置中开启「允许前台主屏操控」"
+        }
+        check(AkashicAccessibilityService.instance != null) {
+            "PHONE_A11Y_OFFLINE: 未开启无障碍服务，无法操控前台；请在 Akashic Shell 设置中开启无障碍服务"
+        }
+        check(isMainDisplayOn(context)) {
+            "PHONE_SCREEN_OFF: 主屏当前处于息屏状态，前台操控要求手机亮屏；请先点亮手机，或配对后台虚拟屏"
+        }
+        if (requireUnlocked) {
+            check(!isMainKeyguardLocked(context)) {
+                "PHONE_SCREEN_LOCKED: 主屏当前处于锁屏状态，前台操控要求手机已解锁；请先解锁手机，或使用后台虚拟屏"
+            }
+        }
+        return Display.DEFAULT_DISPLAY
+    }
+
+    /** 在真正提交前台主屏副作用前二次复核连接、开关、亮屏、解锁与急停状态。 */
+    private fun assertForegroundSideEffectAllowed(context: Context, owner: ConnectionOwner) {
+        check(activeOwner === owner) { "PHONE_STALE_CONNECTION: 连接已失效，已取消前台输入" }
+        check(!foregroundInterrupted) { "PHONE_USER_INTERRUPTED: 用户已在手机端点击停止前台操作" }
+        ensureForegroundReady(context, requireUnlocked = true)
+    }
+
+    /**
+     * 准备目标屏幕：
+     * - BACKGROUND：强制走后台虚拟屏，不可用直接报错不降级；
+     * - FOREGROUND：强制走主屏前台；
+     * - AUTO：优先尝试后台独立虚拟屏，若助手离线或无副作用准备阶段失败则安全降级到前台主屏。
+     */
+    private fun prepareTargetDisplay(
+        context: Context,
+        requestMode: DisplayRequestMode,
+        requireUnlocked: Boolean,
+        forHandToUser: Boolean = false,
+    ): Pair<DisplayTarget, Int> = when (requestMode) {
+        DisplayRequestMode.BACKGROUND -> {
+            if (forHandToUser) {
+                val existing = virtualDisplayId
+                check(existing != null && existing > Display.DEFAULT_DISPLAY && isTrustedVirtualDisplay) {
+                    "后台显示器未就绪，无法移交任务到主屏"
+                }
+                DisplayTarget.BACKGROUND to existing
+            } else {
+                DisplayTarget.BACKGROUND to ensureAwakeDisplay(context)
+            }
+        }
+        DisplayRequestMode.FOREGROUND -> DisplayTarget.FOREGROUND to ensureForegroundReady(context, requireUnlocked)
+        DisplayRequestMode.AUTO -> {
+            if (forHandToUser) {
+                val existing = virtualDisplayId
+                check(existing != null && existing > Display.DEFAULT_DISPLAY && isTrustedVirtualDisplay) {
+                    "后台显示器未就绪，无法移交任务到主屏"
+                }
+                DisplayTarget.BACKGROUND to existing
+            } else if (isVirtualDisplayCapable()) {
+                val bgId = runCatching { ensureAwakeDisplay(context) }.onFailure { err ->
+                    recordError("auto 准备后台虚拟屏失败，尝试降级前台: ${err.message}")
+                }.getOrNull()
+                if (bgId != null) {
+                    DisplayTarget.BACKGROUND to bgId
+                } else {
+                    DisplayTarget.FOREGROUND to ensureForegroundReady(context, requireUnlocked)
+                }
+            } else {
+                DisplayTarget.FOREGROUND to ensureForegroundReady(context, requireUnlocked)
+            }
         }
     }
 
@@ -399,16 +542,33 @@ object PhoneBridgeController {
             .put("supports_tree_v2", true)
             .put("supports_apps", true)
             .put("supports_events", true)
+            .put("supports_foreground", true)
     }
 
     private fun currentStateJson(context: Context): JSONObject {
-        val shReady = ShellHelperHub.shell != null
-        val a11yReady = AkashicAccessibilityService.instance != null
+        val prefs = ShellPrefs(context)
+        val sh = ShellHelperHub.shell
+        val shReady = isVirtualDisplayCapable()
+        val a11y = AkashicAccessibilityService.instance
+        val a11yReady = a11y != null
+        val fgAllowed = prefs.foregroundControlEnabled
         val mode = when {
             shReady -> "virtual_display"
             a11yReady -> "accessibility_only"
             else -> "pairing_required"
         }
+        val defaultTarget = when {
+            shReady -> "background"
+            a11yReady && fgAllowed -> "foreground"
+            else -> "none"
+        }
+        val mainInteractive = isMainDisplayOn(context)
+        val mainLocked = isMainKeyguardLocked(context)
+        val mainFgPkg = if (mainInteractive) {
+            runCatching { sh?.topActivity(Display.DEFAULT_DISPLAY)?.substringBefore('/') }.getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+                ?: runCatching { a11y?.activeForegroundPackage() }.getOrNull().orEmpty()
+        } else ""
         val pkgs = JSONArray()
         synchronized(this) { activePackages.forEach { pkgs.put(it) } }
         return JSONObject()
@@ -419,6 +579,11 @@ object PhoneBridgeController {
             .put("pip_state", pipMode.id)
             .put("active_packages", pkgs)
             .put("takeover_reason", takeoverReason ?: JSONObject.NULL)
+            .put("foreground_allowed", fgAllowed)
+            .put("default_display_target", defaultTarget)
+            .put("main_screen_interactive", mainInteractive)
+            .put("main_screen_locked", mainLocked)
+            .put("main_foreground_package", mainFgPkg)
     }
 
     fun notifyStateChanged() {
@@ -649,27 +814,56 @@ object PhoneBridgeController {
             check(activeOwner === owner) { "PHONE_STALE_CONNECTION: 请求所属连接已失效，未开始操作" }
             when (op) {
                 "observe" -> {
-                    val dispId = ensureAwakeDisplay(context)
+                    val reqMode = parseDisplayRequest(payload)
+                    val (target, dispId) = prepareTargetDisplay(context, reqMode, requireUnlocked = false)
                     lap("awake")
-                    updatePip(if (takeoverReason != null) PipMode.NEEDS_YOU else PipMode.RUNNING, "正在观察屏幕", null)
+                    if (target == DisplayTarget.BACKGROUND) {
+                        backgroundTouchedSinceFinish = true
+                        updatePip(if (takeoverReason != null) PipMode.NEEDS_YOU else PipMode.RUNNING, "正在观察屏幕", null)
+                    } else {
+                        AkashicAccessibilityService.instance?.showForegroundBanner("观察屏幕") { interruptForeground() }
+                    }
                     val wantImg = payload.optBoolean("include_screenshot", false)
                     val generation = displayGeneration
-                    val captured = buildScreenObject(context, dispId, wantImg, payload.optBoolean("auto_screenshot", false), false)
+                    val captured = buildScreenObject(context, dispId, target, wantImg, payload.optBoolean("auto_screenshot", false), false)
                     val screen = publishScreen(owner, requestId, dispId, generation, captured)
                     lap("screen")
                     response.put("ok", true).put("result", screen).put("state", currentStateJson(context))
                 }
                 "action" -> {
-                    val act = readAction(payload)
-                    if (act == PhoneAction.RESUME_FROM_USER) {
-                        check(takeoverReason != null) { "当前没有用户接管等待，未移动任何任务" }
+                    val reqMode = parseDisplayRequest(payload)
+                    val actName = payload.optString("action", "").trim().lowercase()
+                    val forHandToUser = actName == "hand_to_user"
+                    if (reqMode == DisplayRequestMode.FOREGROUND) {
+                        check(!foregroundInterrupted) { "PHONE_USER_INTERRUPTED: 用户已在手机端点击停止前台操作，等待本回合结束后恢复" }
                     }
-                    val dispId = if (act == PhoneAction.HAND_TO_USER) virtualDisplayId ?: Display.INVALID_DISPLAY else ensureAwakeDisplay(context)
+                    val (target, dispId) = prepareTargetDisplay(
+                        context,
+                        reqMode,
+                        requireUnlocked = true,
+                        forHandToUser = forHandToUser,
+                    )
+                    val act = readAction(payload, target)
+                    if (target == DisplayTarget.FOREGROUND) {
+                        check(!foregroundInterrupted) { "PHONE_USER_INTERRUPTED: 用户已在手机端点击停止前台操作，等待本回合结束后恢复" }
+                        check(act != PhoneAction.HAND_TO_USER && act != PhoneAction.RESUME_FROM_USER) {
+                            "当前已在主屏前台执行，无需调用 ${act.name.lowercase()}"
+                        }
+                    } else {
+                        backgroundTouchedSinceFinish = true
+                        if (act == PhoneAction.RESUME_FROM_USER) {
+                            check(takeoverReason != null) { "当前没有用户接管等待，未移动任何任务" }
+                        } else if (act != PhoneAction.HAND_TO_USER) {
+                            check(takeoverReason == null) {
+                                "后台虚拟屏正在等待用户主屏接管 ($takeoverReason)；请先 resume_from_user，或显式传 display=\"foreground\""
+                            }
+                        }
+                    }
                     lap("awake")
-                    val a11yForWait = if (dispId > Display.DEFAULT_DISPLAY) AkashicAccessibilityService.instance else null
+                    val a11yForWait = if (dispId >= Display.DEFAULT_DISPLAY) AkashicAccessibilityService.instance else null
                     val beforeFingerprint = a11yForWait?.screenSignature(dispId)
                     val generation = displayGeneration
-                    val result = runAction(context, dispId, act, payload)
+                    val result = runAction(context, owner, dispId, target, act, payload)
                     val textReadBack = result.text?.let { matchesText(it, dispId) } == true
                     lap("action")
                     val wantImg = payload.optBoolean("include_screenshot", false)
@@ -696,7 +890,7 @@ object PhoneBridgeController {
                                 requireNonEmpty = act == PhoneAction.LAUNCH_APP,
                                 nowMs = { SystemClock.uptimeMillis() },
                                 sleepMs = { ms -> SystemClock.sleep(ms) },
-                                quietForMs = { now -> a11yForWait.quietForMs(now) },
+                                quietForMs = { now -> a11yForWait.quietForMs(dispId, now) },
                                 readFingerprint = { a11yForWait.screenSignature(dispId) },
                             )
                             timing.put("settle_ms", waitRes.waitedMs)
@@ -707,9 +901,12 @@ object PhoneBridgeController {
                             timing.put("settle_ms", waitSpec.capMs)
                         }
                     }
+                    if (target == DisplayTarget.FOREGROUND) {
+                        check(!foregroundInterrupted) { "PHONE_USER_INTERRUPTED: 用户已在手机端点击停止前台操作" }
+                    }
                     result.text?.let { text ->
                         check(matchesText(text, dispId)) {
-                            "PHONE_INPUT_NOT_CONFIRMED: 未能在原后台输入框读回完整目标值；内容可能已部分改变，请重新观察，不要直接重试"
+                            "PHONE_INPUT_NOT_CONFIRMED: 未能在原输入框读回完整目标值；内容可能已部分改变，请重新观察，不要直接重试"
                         }
                     }
                     // 微信屏蔽无障碍树，不必每步白等 1.5 秒；其他应用空树最多等 1.5 秒。
@@ -721,7 +918,7 @@ object PhoneBridgeController {
                         SystemClock.sleep(150L)
                     }
                     // 截图只在需要时附上：显式要求、树为空或过稀、动作后界面没有变化。
-                    val captured = buildScreenObject(context, dispId, wantImg, payload.optBoolean("auto_screenshot", false), unchanged)
+                    val captured = buildScreenObject(context, dispId, target, wantImg, payload.optBoolean("auto_screenshot", false), unchanged)
                     val screen = publishScreen(owner, requestId, dispId, generation, captured)
                     lap("screen")
                     response.put("ok", true).put(
@@ -758,17 +955,29 @@ object PhoneBridgeController {
                     response.put("ok", true).put("result", JSONObject(raw))
                 }
                 "finish" -> {
-                    val finalPreview = releaseVirtualDisplay()
-                    updatePip(PipMode.DONE, "已完成", finalPreview)
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        if (pipMode == PipMode.DONE) updatePip(PipMode.HIDDEN, "后台待命", null)
-                    }, 2_200L)
+                    AkashicAccessibilityService.instance?.hideForegroundBanner()
+                    foregroundInterrupted = false
+                    fgRefRegistry.forgetNodes()
+                    publishedRefs.entries.removeIf { it.value == Display.DEFAULT_DISPLAY }
+                    val shouldReleaseBg = virtualDisplayId != null && backgroundTouchedSinceFinish && takeoverReason == null
+                    val finalPreview = if (shouldReleaseBg) releaseVirtualDisplay() else null
+                    if (shouldReleaseBg) {
+                        updatePip(PipMode.DONE, "已完成", finalPreview)
+                        Handler(Looper.getMainLooper()).postDelayed({
+                            if (pipMode == PipMode.DONE) updatePip(PipMode.HIDDEN, "后台待命", null)
+                        }, 2_200L)
+                    }
+                    val finishMsg = if (shouldReleaseBg) {
+                        "已结束整块后台显示器控制；不支持按包保留或关闭，不保证最近任务、进程或音频已停止"
+                    } else {
+                        "已结束前台操控并隐藏提示条（未改动主屏现有应用与挂起的后台会话）"
+                    }
                     response.put("ok", true).put(
                         "result",
                         JSONObject()
                             .put("kept", JSONArray())
                             .put("closed", JSONArray())
-                            .put("message", "已结束整块后台显示器控制；不支持按包保留或关闭，不保证最近任务、进程或音频已停止"),
+                            .put("message", finishMsg),
                     ).put("state", currentStateJson(context))
                 }
                 else -> error("未知端侧操作: $op")
@@ -787,26 +996,67 @@ object PhoneBridgeController {
     private data class TextChange(val target: AccessibilityNodeInfo, val value: String)
     private data class ActionResult(val message: String, val text: TextChange?)
 
-    /** 执行动作，只把实时读回一致的输入标记为已确认。 */
-    private fun runAction(context: Context, dispId: Int, action: PhoneAction, payload: JSONObject): ActionResult {
-        val sh = ShellHelperHub.shell
+    private fun advanceWatermark(dispId: Int) {
+        if (dispId == Display.DEFAULT_DISPLAY) {
+            fgRequiredScreenshotUptimeMs = SystemClock.uptimeMillis()
+        } else {
+            advanceFrameWatermark()
+        }
+    }
+
+    private fun updateActionIndicator(target: DisplayTarget, label: String) {
+        if (target == DisplayTarget.FOREGROUND) {
+            AkashicAccessibilityService.instance?.showForegroundBanner(label) { interruptForeground() }
+        } else {
+            updatePip(PipMode.RUNNING, label, null)
+        }
+    }
+
+    /** 执行动作，只把实时读回一致的输入标记为已确认；前台副作用提交前二次校验亮屏、解锁、开关与急停状态。 */
+    private fun runAction(
+        context: Context,
+        owner: ConnectionOwner,
+        dispId: Int,
+        target: DisplayTarget,
+        action: PhoneAction,
+        payload: JSONObject,
+    ): ActionResult {
+        val sh = ShellHelperHub.shell?.takeIf { runCatching { it.asBinder().isBinderAlive }.getOrDefault(false) }
         val a11y = AkashicAccessibilityService.instance
+        val isForeground = target == DisplayTarget.FOREGROUND && dispId == Display.DEFAULT_DISPLAY
         val backgroundDisplay = sh != null && isTrustedVirtualDisplay && dispId > Display.DEFAULT_DISPLAY
-        check(backgroundDisplay || action == PhoneAction.HAND_TO_USER) { "后台显示器已失效，未接管主屏" }
+        check(isForeground || backgroundDisplay || action == PhoneAction.HAND_TO_USER) { "后台显示器已失效，未接管主屏" }
         var textChange: TextChange? = null
         val message = when (action) {
             PhoneAction.LAUNCH_APP -> {
                 val pkg = payload.getString("package_name")
-                val target = checkNotNull(sh) { "后台助手未连接" }
-                advanceFrameWatermark()
-                val code = target.startApp(dispId, pkg)
-                if (code == 2) error("手机上未找到可启动的应用: $pkg")
-                if (code == 4) error("PHONE_APP_IN_USE: $pkg 正显示在手机主屏（用户可能在用）或被其他显示器占用，后台不抢；请稍后重试，或请用户移交")
-                check(code == 0 || code == 5) { "后台虚拟屏启动 $pkg 失败 (code=$code)" }
-                synchronized(this) { activePackages.add(pkg) }
-                updatePip(PipMode.RUNNING, "后台运行 $pkg", null)
-                if (code == 5) "已把主屏后台的 $pkg 借到后台显示器 (#$dispId) 继续使用；收尾时归还主屏"
-                else "已向后台显示器 (#$dispId) 提交启动应用 $pkg 的请求"
+                if (isForeground) assertForegroundSideEffectAllowed(context, owner)
+                advanceWatermark(dispId)
+                if (isForeground) {
+                    val startedByHelper = sh?.let { helper ->
+                        val code = helper.startApp(Display.DEFAULT_DISPLAY, pkg)
+                        if (code == 2) error("手机上未找到可启动的应用: $pkg")
+                        code == 0
+                    } ?: false
+                    if (!startedByHelper) {
+                        val intent = context.packageManager.getLaunchIntentForPackage(pkg)
+                            ?: error("手机上未找到可启动的应用: $pkg")
+                        val started = a11y?.startForegroundIntent(intent) == true
+                        check(started) { "前台启动 $pkg 失败，请确认无障碍服务正常且屏幕已解锁" }
+                    }
+                    updateActionIndicator(target, "打开 $pkg")
+                    "已在前台主屏启动应用 $pkg"
+                } else {
+                    val helper = checkNotNull(sh) { "后台助手未连接" }
+                    val code = helper.startApp(dispId, pkg)
+                    if (code == 2) error("手机上未找到可启动的应用: $pkg")
+                    if (code == 4) error("PHONE_APP_IN_USE: $pkg 正显示在手机主屏（用户可能在用）或被其他显示器占用，后台不抢；请稍后重试，或显式传 display=\"foreground\" 操控前台")
+                    check(code == 0 || code == 5) { "后台虚拟屏启动 $pkg 失败 (code=$code)" }
+                    synchronized(this) { activePackages.add(pkg) }
+                    updateActionIndicator(target, "后台运行 $pkg")
+                    if (code == 5) "已把主屏后台的 $pkg 借到后台显示器 (#$dispId) 继续使用；收尾时归还主屏"
+                    else "已向后台显示器 (#$dispId) 提交启动应用 $pkg 的请求"
+                }
             }
             PhoneAction.TAP -> {
                 val element = targetElement(dispId, payload, TargetUse.TAP)
@@ -821,31 +1071,41 @@ object PhoneBridgeController {
                     x = payload.getInt("x")
                     y = payload.getInt("y")
                 }
-                advanceFrameWatermark()
-                check(sh != null && sh.injectTap(dispId, x, y)) { "后台点击未被接受，请重新观察屏幕" }
-                updatePip(PipMode.RUNNING, element?.let { "点击 ${it.name.take(12)}" } ?: "点击 ($x, $y)", null)
-                element?.let { "已点击 @${it.ref} ${it.role} \"${it.name}\"" } ?: "已在后台显示器点击 ($x, $y)"
+                if (isForeground) assertForegroundSideEffectAllowed(context, owner)
+                advanceWatermark(dispId)
+                val ok = if (isForeground) {
+                    (sh != null && sh.injectTap(Display.DEFAULT_DISPLAY, x, y)) ||
+                        (a11y != null && a11y.performTap(Display.DEFAULT_DISPLAY, x.toFloat(), y.toFloat()))
+                } else {
+                    sh != null && sh.injectTap(dispId, x, y)
+                }
+                check(ok) { if (isForeground) "前台点击未被接受，请重新观察屏幕" else "后台点击未被接受，请重新观察屏幕" }
+                updateActionIndicator(target, element?.let { "点击 ${it.name.take(12)}" } ?: "点击 ($x, $y)")
+                element?.let { "已点击 @${it.ref} ${it.role} \"${it.name}\"" }
+                    ?: if (isForeground) "已在前台主屏点击 ($x, $y)" else "已在后台显示器点击 ($x, $y)"
             }
             PhoneAction.TYPE_TEXT, PhoneAction.CLEAR_TEXT -> {
                 val text = if (action == PhoneAction.CLEAR_TEXT) "" else payload.getString("text")
                 val element = targetElement(dispId, payload, TargetUse.EDIT)
                     ?: freshTree(dispId).elements.values.firstOrNull { it.editable && it.node.isFocused && isLive(it, dispId) }
                     ?: error("当前没有聚焦输入框，请用 @编号或输入框文字指定目标")
-                val target = element.node
-                check(target.isEditable) { "@${element.ref} ${element.role} \"${element.name}\" 不是输入框，请指定输入框本身" }
-                check(a11y != null && run { advanceFrameWatermark(); a11y.setNodeText(target, text) }) {
+                val node = element.node
+                check(node.isEditable) { "@${element.ref} ${element.role} \"${element.name}\" 不是输入框，请指定输入框本身" }
+                if (isForeground) assertForegroundSideEffectAllowed(context, owner)
+                check(a11y != null && run { advanceWatermark(dispId); a11y.setNodeText(node, text) }) {
                     "输入框拒绝 ACTION_SET_TEXT；未覆盖用户剪贴板，请使用应用支持的输入方式"
                 }
-                textChange = TextChange(target, text)
-                updatePip(PipMode.RUNNING, "输入文本", null)
+                textChange = TextChange(node, text)
+                updateActionIndicator(target, "输入文本")
                 if (action == PhoneAction.CLEAR_TEXT) "已清空输入框" else "已输入文本 (${text.length} 字)"
             }
             PhoneAction.SCROLL -> {
                 val dir = payload.optString("direction", "down")
                 targetElement(dispId, payload, TargetUse.SCROLL)?.let { element ->
-                    return ActionResult(scrollElement(dispId, element, dir), null)
+                    if (isForeground) assertForegroundSideEffectAllowed(context, owner)
+                    return ActionResult(scrollElement(dispId, target, element, dir), null)
                 }
-                val geometry = ownedGeometry(context, dispId)
+                val geometry = displayGeometry(context, dispId)
                 val cx = geometry.width / 2
                 val h = geometry.height
                 val (x1, y1, x2, y2) = when (dir) {
@@ -854,9 +1114,16 @@ object PhoneBridgeController {
                     "left" -> listOf((geometry.width * 0.8f).toInt(), h / 2, (geometry.width * 0.2f).toInt(), h / 2)
                     else -> listOf((geometry.width * 0.2f).toInt(), h / 2, (geometry.width * 0.8f).toInt(), h / 2)
                 }
-                advanceFrameWatermark()
-                check(sh != null && sh.injectSwipe(dispId, x1, y1, x2, y2, 320)) { "后台滚动未被接受" }
-                updatePip(PipMode.RUNNING, "滚动 ($dir)", null)
+                if (isForeground) assertForegroundSideEffectAllowed(context, owner)
+                advanceWatermark(dispId)
+                val ok = if (isForeground) {
+                    (sh != null && sh.injectSwipe(Display.DEFAULT_DISPLAY, x1, y1, x2, y2, 320)) ||
+                        (a11y != null && a11y.performSwipe(Display.DEFAULT_DISPLAY, x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), 320L))
+                } else {
+                    sh != null && sh.injectSwipe(dispId, x1, y1, x2, y2, 320)
+                }
+                check(ok) { if (isForeground) "前台滚动未被接受" else "后台滚动未被接受" }
+                updateActionIndicator(target, "滚动 ($dir)")
                 "已执行滚动 ($dir)"
             }
             PhoneAction.SWIPE -> {
@@ -865,28 +1132,74 @@ object PhoneBridgeController {
                 val x2 = payload.getInt("end_x")
                 val y2 = payload.getInt("end_y")
                 val dur = payload.optInt("duration_ms", 300)
-                advanceFrameWatermark()
-                check(sh != null && sh.injectSwipe(dispId, x1, y1, x2, y2, dur)) { "后台滑动未被接受" }
+                if (isForeground) assertForegroundSideEffectAllowed(context, owner)
+                advanceWatermark(dispId)
+                val ok = if (isForeground) {
+                    (sh != null && sh.injectSwipe(Display.DEFAULT_DISPLAY, x1, y1, x2, y2, dur)) ||
+                        (a11y != null && a11y.performSwipe(Display.DEFAULT_DISPLAY, x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur.toLong()))
+                } else {
+                    sh != null && sh.injectSwipe(dispId, x1, y1, x2, y2, dur)
+                }
+                check(ok) { if (isForeground) "前台滑动未被接受" else "后台滑动未被接受" }
+                updateActionIndicator(target, "滑动")
                 "已滑动 ($x1,$y1)->($x2,$y2)"
             }
             PhoneAction.BACK -> {
-                advanceFrameWatermark()
-                check(sh != null && sh.injectKey(dispId, KeyEvent.KEYCODE_BACK)) { "后台返回键未被接受" }
+                if (isForeground) assertForegroundSideEffectAllowed(context, owner)
+                advanceWatermark(dispId)
+                val ok = if (isForeground) {
+                    (sh != null && sh.injectKey(Display.DEFAULT_DISPLAY, KeyEvent.KEYCODE_BACK)) ||
+                        (a11y != null && a11y.performSystemKey("BACK"))
+                } else {
+                    sh != null && sh.injectKey(dispId, KeyEvent.KEYCODE_BACK)
+                }
+                check(ok) { if (isForeground) "前台返回键未被接受" else "后台返回键未被接受" }
+                updateActionIndicator(target, "返回")
                 "已执行返回键"
             }
             PhoneAction.PRESS_KEY -> {
-                val key = payload.getString("key_code")
-                val code = appKeyCode(key)
-                advanceFrameWatermark()
-                check(sh != null && sh.injectKey(dispId, code)) { "后台按键未被接受" }
-                "已向后台应用发送按键 $key"
+                val key = payload.getString("key_code").trim()
+                val upper = key.uppercase()
+                if (isForeground) assertForegroundSideEffectAllowed(context, owner)
+                advanceWatermark(dispId)
+                if (isForeground && upper in FOREGROUND_SYSTEM_KEYS) {
+                    val ok = a11y != null && a11y.performSystemKey(upper)
+                    check(ok) { "前台系统按键 $upper 未被接受" }
+                    updateActionIndicator(target, "按键 $upper")
+                    "已在前台主屏执行系统按键 $upper"
+                } else {
+                    val code = appKeyCode(key, allowForegroundSystem = isForeground)
+                    val ok = if (isForeground) {
+                        (sh != null && sh.injectKey(Display.DEFAULT_DISPLAY, code)) ||
+                            (code == KeyEvent.KEYCODE_ENTER && a11y != null && a11y.performImeEnter(Display.DEFAULT_DISPLAY)) ||
+                            (code == KeyEvent.KEYCODE_BACK && a11y != null && a11y.performSystemKey("BACK"))
+                    } else {
+                        sh != null && sh.injectKey(dispId, code)
+                    }
+                    check(ok) {
+                        if (isForeground && sh == null) "当前为纯无障碍前台模式，不支持底层按键 $key（可配对 UID 2000 助手或改用 type_text/HOME/BACK/RECENTS）"
+                        else "按键 $key 未被接受"
+                    }
+                    updateActionIndicator(target, "按键 $key")
+                    if (isForeground) "已向前台主屏发送按键 $key" else "已向后台应用发送按键 $key"
+                }
             }
             PhoneAction.OPEN_LINK -> {
                 val uri = payload.optString("uri")
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 if (!payload.isNull("package_name")) payload.optString("package_name").takeIf { it.isNotEmpty() }?.let { intent.setPackage(it) }
-                checkIntentStarted(sh, dispId, intent)
-                "已向后台显示器提交打开链接请求 $uri"
+                if (isForeground) {
+                    assertForegroundSideEffectAllowed(context, owner)
+                    advanceWatermark(dispId)
+                    val ok = (sh != null && sh.startIntent(Display.DEFAULT_DISPLAY, intent) == 0) ||
+                        (a11y != null && a11y.startForegroundIntent(intent))
+                    check(ok) { "前台无法打开链接 $uri" }
+                    updateActionIndicator(target, "打开链接")
+                    "已在前台主屏打开链接 $uri"
+                } else {
+                    checkIntentStarted(sh, dispId, intent)
+                    "已向后台显示器提交打开链接请求 $uri"
+                }
             }
             PhoneAction.SHARE_TEXT -> {
                 val pkg = payload.optString("package_name")
@@ -897,8 +1210,18 @@ object PhoneBridgeController {
                     if (pkg.isNotEmpty()) setPackage(pkg)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                checkIntentStarted(sh, dispId, intent)
-                "已向后台显示器提交分享界面请求 $pkg"
+                if (isForeground) {
+                    assertForegroundSideEffectAllowed(context, owner)
+                    advanceWatermark(dispId)
+                    val ok = (sh != null && sh.startIntent(Display.DEFAULT_DISPLAY, intent) == 0) ||
+                        (a11y != null && a11y.startForegroundIntent(intent))
+                    check(ok) { "前台无法打开分享界面 $pkg" }
+                    updateActionIndicator(target, "分享文本")
+                    "已在前台主屏打开分享界面 $pkg"
+                } else {
+                    checkIntentStarted(sh, dispId, intent)
+                    "已向后台显示器提交分享界面请求 $pkg"
+                }
             }
             PhoneAction.HAND_TO_USER -> {
                 val reason = payload.optString("reason", "需要您在手机主屏幕确认操作")
@@ -947,15 +1270,21 @@ object PhoneBridgeController {
         return shown == change.value || (change.value.isNotEmpty() && shown.endsWith(change.value))
     }
 
-    /** 只发布本次 RPC 的最终树；编号由 RefRegistry 跨快照保持，动作时按身份核对。 */
+    /** 只发布本次 RPC 的最终树；编号由 RefRegistry 跨快照保持，按 displayId 隔离防跨屏串台。 */
     @Synchronized
     private fun publishScreen(owner: ConnectionOwner, requestId: String, displayId: Int,
                               generation: Any, captured: CapturedScreen): JSONObject {
-        check(activeOwner === owner && displayId == (virtualDisplayId ?: Display.INVALID_DISPLAY) && generation === displayGeneration) {
-            "PHONE_SNAPSHOT_STALE: 捕获期间连接或后台显示器已变化，请重新观察"
+        if (displayId == Display.DEFAULT_DISPLAY) {
+            check(activeOwner === owner) { "PHONE_SNAPSHOT_STALE: 捕获期间连接已变化，请重新观察" }
+        } else {
+            check(activeOwner === owner && displayId == (virtualDisplayId ?: Display.INVALID_DISPLAY) && generation === displayGeneration) {
+                "PHONE_SNAPSHOT_STALE: 捕获期间连接或后台显示器已变化，请重新观察"
+            }
         }
         captured.json.put("snapshot_ref", requestId)
-        publishedRefs.addAll(captured.elements.keys)
+        for (ref in captured.elements.keys) {
+            publishedRefs[ref] = displayId
+        }
         return captured.json
     }
 
@@ -976,25 +1305,29 @@ object PhoneBridgeController {
     }
 
     private fun freshTree(displayId: Int): ScreenTree {
-        val a11y = checkNotNull(AkashicAccessibilityService.instance) { "无障碍服务未连接，无法读取后台界面" }
-        return a11y.dumpScreen(displayId, refRegistry).tree
+        val a11y = checkNotNull(AkashicAccessibilityService.instance) { "无障碍服务未连接，无法读取界面" }
+        return a11y.dumpScreen(displayId, refRegistryFor(displayId)).tree
     }
 
-    /** 节点必须仍可见、属于本次后台显示器且仍是同一个控件，禁止用旧缓存操作用户主屏。 */
+    /** 节点必须仍可见、属于本次目标显示器且仍是同一个控件，禁止跨屏误操作。 */
     private fun isLive(element: ScreenElement, displayId: Int): Boolean {
         val node = element.node
-        return displayId > Display.DEFAULT_DISPLAY && node.refresh() && node.isVisibleToUser &&
+        return displayId >= Display.DEFAULT_DISPLAY && node.refresh() && node.isVisibleToUser &&
             node.window?.displayId == displayId && ScreenModel.ownKey(node) == element.ownKey
     }
 
-    // 1. @编号必须是已发布过的 2. 动作前重读界面，同一编号意味着同一节点且名称等指纹未变 3. 语义定位要求唯一。
+    // 1. @编号必须是已发布过且属于当前屏幕的 2. 动作前重读界面，同一编号意味着同一节点且名称等指纹未变 3. 语义定位要求唯一。
     private fun targetElement(displayId: Int, payload: JSONObject, use: TargetUse): ScreenElement? {
         val selector = readSelector(payload)
         val ref = if (payload.has("node_id") && !payload.isNull("node_id")) payload.getInt("node_id") else null
         if (selector == null && ref == null) return null
         if (ref != null) {
-            check(ref in publishedRefs) {
+            val ownerDisplay = publishedRefs[ref]
+            check(ownerDisplay != null) {
                 "PHONE_NODE_STALE: @$ref 不是当前 Shell 发布过的编号（可能已重启），请重新观察"
+            }
+            check(ownerDisplay == displayId) {
+                "PHONE_NODE_WRONG_DISPLAY: @$ref 属于另一块屏幕 (#$ownerDisplay)，当前操作的是 #$displayId，请先观察当前屏幕再选元素"
             }
             val element = freshTree(displayId).elements[ref]?.takeIf { isLive(it, displayId) }
             return checkNotNull(element) { "PHONE_NODE_STALE: @$ref 已不在当前界面或内容已变化，请按最新快照重新选择" }
@@ -1020,11 +1353,11 @@ object PhoneBridgeController {
         return ScreenSelector(field("text"), raw.optBoolean("exact", false), field("resource_id"), field("role"))
     }
 
-    private fun scrollElement(displayId: Int, element: ScreenElement, dir: String): String {
+    private fun scrollElement(displayId: Int, target: DisplayTarget, element: ScreenElement, dir: String): String {
         val a11y = AkashicAccessibilityService.instance
-        advanceFrameWatermark()
+        advanceWatermark(displayId)
         if (a11y != null && a11y.scrollNode(element.node, dir)) {
-            updatePip(PipMode.RUNNING, "滚动 ($dir)", null)
+            updateActionIndicator(target, "滚动 ($dir)")
             return "已滚动 @${element.ref} ${element.role} ($dir)"
         }
         // 控件不支持无障碍滚动时，在它自己的范围内滑动，不扫过整屏。
@@ -1036,8 +1369,15 @@ object PhoneBridgeController {
             "left" -> listOf(r.left + r.width() * 4 / 5, r.centerY(), r.left + r.width() / 5, r.centerY())
             else -> listOf(r.left + r.width() / 5, r.centerY(), r.left + r.width() * 4 / 5, r.centerY())
         }
-        val sh = ShellHelperHub.shell
-        check(sh != null && sh.injectSwipe(displayId, x1, y1, x2, y2, 320)) { "后台滚动未被接受" }
+        val sh = ShellHelperHub.shell?.takeIf { runCatching { it.asBinder().isBinderAlive }.getOrDefault(false) }
+        val ok = if (displayId == Display.DEFAULT_DISPLAY) {
+            (sh != null && sh.injectSwipe(Display.DEFAULT_DISPLAY, x1, y1, x2, y2, 320)) ||
+                (a11y != null && a11y.performSwipe(Display.DEFAULT_DISPLAY, x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), 320L))
+        } else {
+            sh != null && sh.injectSwipe(displayId, x1, y1, x2, y2, 320)
+        }
+        check(ok) { "滚动未被接受" }
+        updateActionIndicator(target, "滑动 ($dir)")
         return "已在 @${element.ref} 范围内滑动 ($dir)"
     }
 
@@ -1045,12 +1385,21 @@ object PhoneBridgeController {
         val target = checkNotNull(shell) { "后台助手未连接" }
         advanceFrameWatermark()
         val code = target.startIntent(displayId, intent)
-        check(code != 4) { "PHONE_APP_IN_USE: 目标应用正显示在手机主屏（用户可能在用）或被其他显示器占用，后台不抢；请稍后重试，或请用户移交" }
+        check(code != 4) { "PHONE_APP_IN_USE: 目标应用正显示在手机主屏（用户可能在用）或被其他显示器占用，后台不抢；请稍后重试，或显式传 display=\"foreground\" 操控前台" }
         check(code == 0 || code == 5) { "后台目标无法启动 (code=$code)" }
     }
 
-    private fun appKeyCode(key: String): Int {
-        val code = when (key.uppercase()) {
+    private fun appKeyCode(key: String, allowForegroundSystem: Boolean = false): Int {
+        val upper = key.trim().uppercase()
+        if (allowForegroundSystem && upper in FOREGROUND_SYSTEM_KEYS) {
+            return when (upper) {
+                "BACK" -> KeyEvent.KEYCODE_BACK
+                "HOME" -> KeyEvent.KEYCODE_HOME
+                "RECENTS" -> KeyEvent.KEYCODE_APP_SWITCH
+                else -> KeyEvent.KEYCODE_UNKNOWN
+            }
+        }
+        val code = when (upper) {
             "BACK" -> KeyEvent.KEYCODE_BACK
             "ENTER" -> KeyEvent.KEYCODE_ENTER
             else -> key.toIntOrNull() ?: error("未知应用按键 $key")
@@ -1066,7 +1415,10 @@ object PhoneBridgeController {
             code in setOf(KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_AT, KeyEvent.KEYCODE_PLUS,
                 KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_ESCAPE,
                 KeyEvent.KEYCODE_FORWARD_DEL, KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.KEYCODE_MOVE_END, KeyEvent.KEYCODE_INSERT)
-        check(allowed) { "后台仅支持应用文字和导航键；HOME、最近任务、音量及电源等系统控制由用户操作" }
+        check(allowed) {
+            if (allowForegroundSystem) "前台支持应用按键以及 BACK、HOME、RECENTS、NOTIFICATIONS、QUICK_SETTINGS；电源和音量键由用户操作"
+            else "后台仅支持应用文字和导航键；HOME、最近任务、音量及电源等系统控制由用户操作（或在显式前台模式使用）"
+        }
         return code
     }
 
@@ -1078,7 +1430,7 @@ object PhoneBridgeController {
     }
 
     /** 在创建显示器或输入之前校验动作参数，缺值不能静默变成别的动作。 */
-    private fun readAction(payload: JSONObject): PhoneAction {
+    private fun readAction(payload: JSONObject, target: DisplayTarget): PhoneAction {
         val raw = payload.getString("action")
         val action = PhoneAction.entries.firstOrNull { it.name.lowercase() == raw }
             ?: error("未知手机动作: $raw")
@@ -1109,7 +1461,7 @@ object PhoneBridgeController {
                 string("direction")
                 require(payload.getString("direction") in setOf("up", "down", "left", "right")) { "未知滚动方向" }
             }
-            PhoneAction.PRESS_KEY -> { string("key_code"); appKeyCode(payload.getString("key_code")) }
+            PhoneAction.PRESS_KEY -> { string("key_code"); appKeyCode(payload.getString("key_code"), allowForegroundSystem = target == DisplayTarget.FOREGROUND) }
             PhoneAction.OPEN_LINK -> { string("uri"); require(payload.getString("uri").isNotBlank()) { "uri 不能为空" } }
             PhoneAction.HAND_TO_USER -> { string("reason"); require(payload.getString("reason").isNotBlank()) { "移交原因不能为空" } }
             PhoneAction.WAIT -> if (payload.has("duration_ms")) integer("duration_ms", 10..10_000)
@@ -1291,17 +1643,62 @@ object PhoneBridgeController {
             ?: error("PHONE_FRAME_NOT_FRESH: 5秒内未取得动作水位之后的生产帧；未返回旧图，请重新观察")
     }
 
+    private fun displayGeometry(context: Context, displayId: Int): DisplayGeometry {
+        if (displayId == Display.DEFAULT_DISPLAY) {
+            val display = checkNotNull(context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)) {
+                "PHONE_DISPLAY_GONE: 无法读取主屏信息"
+            }
+            val size = Point()
+            @Suppress("DEPRECATION")
+            display.getRealSize(size)
+            check(size.x > 0 && size.y > 0) { "PHONE_DISPLAY_GEOMETRY: 主屏逻辑尺寸无效" }
+            return DisplayGeometry(size.x, size.y, display.rotation)
+        }
+        return ownedGeometry(context, displayId)
+    }
+
+    private data class ForegroundCapture(val png: ByteArray?, val secureWindow: Boolean)
+
+    private fun captureForegroundPng(accessibility: AkashicAccessibilityService?): ForegroundCapture {
+        val a11y = checkNotNull(accessibility) { "无障碍服务未连接，无法截取主屏画面" }
+        val watermark = fgRequiredScreenshotUptimeMs
+        repeat(2) { attempt ->
+            when (val outcome = a11y.captureScreenshotOutcome(Display.DEFAULT_DISPLAY)) {
+                is ScreenshotOutcome.Ok -> {
+                    val shot = outcome.screenshot
+                    if (watermark <= 0L || shot.uptimeMs >= watermark) {
+                        return ForegroundCapture(shot.png, false)
+                    }
+                    if (attempt == 0) {
+                        SystemClock.sleep(150L)
+                        return@repeat
+                    }
+                    recordError("PHONE_FG_SCREENSHOT_STALE: capture=${shot.uptimeMs} required=$watermark")
+                    return ForegroundCapture(null, false)
+                }
+                ScreenshotOutcome.SecureWindow -> return ForegroundCapture(null, true)
+                is ScreenshotOutcome.Failed -> {
+                    recordError("主屏无障碍截图失败: ${outcome.message}")
+                    return ForegroundCapture(null, false)
+                }
+            }
+        }
+        return ForegroundCapture(null, false)
+    }
+
     private fun buildScreenObject(
         context: Context,
         dispId: Int,
+        target: DisplayTarget,
         includeScreenshot: Boolean,
         autoScreenshot: Boolean,
         unchanged: Boolean,
     ): CapturedScreen {
-        val sh = ShellHelperHub.shell
+        val sh = ShellHelperHub.shell?.takeIf { runCatching { it.asBinder().isBinderAlive }.getOrDefault(false) }
         val a11y = AkashicAccessibilityService.instance
-        val geometry = if (dispId > Display.DEFAULT_DISPLAY) ownedGeometry(context, dispId) else DisplayGeometry(0, 0, 0)
-        val readout = if (dispId > Display.DEFAULT_DISPLAY) a11y?.dumpScreen(dispId, refRegistry) else null
+        val isForeground = target == DisplayTarget.FOREGROUND && dispId == Display.DEFAULT_DISPLAY
+        val geometry = if (dispId >= Display.DEFAULT_DISPLAY) displayGeometry(context, dispId) else DisplayGeometry(0, 0, 0)
+        val readout = if (dispId >= Display.DEFAULT_DISPLAY) a11y?.dumpScreen(dispId, refRegistryFor(dispId)) else null
         val tree = readout?.tree
         val screenshotReason = when {
             includeScreenshot -> "requested"
@@ -1310,22 +1707,39 @@ object PhoneBridgeController {
             unchanged -> "no_change"
             else -> null
         }
-        val topComp = if (sh != null && dispId > 0) runCatching { sh.topActivity(dispId) }.getOrNull() else null
-        val resolvedPkg = if (dispId > Display.DEFAULT_DISPLAY) {
+        val topComp = if (sh != null && dispId >= Display.DEFAULT_DISPLAY) runCatching { sh.topActivity(dispId) }.getOrNull() else null
+        val resolvedPkg = if (dispId >= Display.DEFAULT_DISPLAY) {
             topComp?.substringBefore('/')?.takeIf { it.isNotEmpty() } ?: readout?.packageName.orEmpty()
         } else ""
-        val resolvedAct = if (dispId > Display.DEFAULT_DISPLAY) {
+        val resolvedAct = if (dispId >= Display.DEFAULT_DISPLAY) {
             topComp?.substringAfter('/', "")?.takeIf { it.isNotEmpty() }.orEmpty()
         } else ""
 
-        val returnedPng = if (screenshotReason != null && dispId > Display.DEFAULT_DISPLAY) {
-            val reader = ownedFrameReader(dispId)
-            val natural = geometry.rotation == 0 && reader.width == geometry.width && reader.height == geometry.height
-            if (natural) captureDisplayPng(dispId, a11y) else captureLogicalPng(dispId, a11y)
-        } else null
+        var secureWindow = false
+        val returnedPng: ByteArray? = when {
+            screenshotReason == null -> null
+            isForeground -> {
+                val fgCap = captureForegroundPng(a11y)
+                secureWindow = fgCap.secureWindow
+                fgCap.png
+            }
+            dispId > Display.DEFAULT_DISPLAY -> {
+                val reader = ownedFrameReader(dispId)
+                val natural = geometry.rotation == 0 && reader.width == geometry.width && reader.height == geometry.height
+                if (natural) captureDisplayPng(dispId, a11y) else captureLogicalPng(dispId, a11y)
+            }
+            else -> null
+        }
+
+        val screenLocked = if (isForeground) {
+            context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+        } else false
 
         val screen = JSONObject()
             .put("display_id", dispId)
+            .put("display_target", target.wire)
+            .put("screen_locked", screenLocked)
+            .put("secure_window", secureWindow)
             .put("width", geometry.width)
             .put("height", geometry.height)
             .put("rotation", geometry.rotation)
@@ -1337,7 +1751,7 @@ object PhoneBridgeController {
             .put("tree_version", 2)
             .put("truncated", tree?.truncated ?: false)
             .put("has_webview", tree?.hasWebView ?: false)
-            .put("screenshot_reason", screenshotReason ?: JSONObject.NULL)
+            .put("screenshot_reason", if (returnedPng != null) screenshotReason else JSONObject.NULL)
             .put("takeover_reason", takeoverReason ?: JSONObject.NULL)
             .apply {
                 if (returnedPng != null && returnedPng.isNotEmpty()) {

@@ -2,19 +2,32 @@ package com.akashic.shell
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.util.TypedValue
 import android.view.Display
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.LinearLayout
+import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -28,14 +41,26 @@ data class ScreenReadout(
 
 data class CapturedScreenshot(val png: ByteArray, val uptimeMs: Long)
 
+sealed class ScreenshotOutcome {
+    data class Ok(val screenshot: CapturedScreenshot) : ScreenshotOutcome()
+    data object SecureWindow : ScreenshotOutcome()
+    data class Failed(val errorCode: Int, val message: String) : ScreenshotOutcome()
+}
+
 open class AkashicAccessibilityService : AccessibilityService() {
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
-    @Volatile private var lastUiEventUptimeMs: Long = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val lastUiEventByDisplay = ConcurrentHashMap<Int, Long>()
+    @Volatile private var lastScreenshotAttemptMs: Long = 0L
+    private var fgBannerView: View? = null
+    private var fgBannerLabel: TextView? = null
+    private var fgStopCallback: (() -> Unit)? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         ShellStatus.notifyChanged()
+        PhoneBridgeController.notifyStateChanged()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -45,13 +70,154 @@ open class AkashicAccessibilityService : AccessibilityService() {
             type == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
             type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
         ) {
-            lastUiEventUptimeMs = SystemClock.uptimeMillis()
+            val now = SystemClock.uptimeMillis()
+            val dispId = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    event.source?.window?.displayId
+                } else null
+            }.getOrNull()
+            if (dispId != null && dispId >= 0) {
+                lastUiEventByDisplay[dispId] = now
+            }
         }
     }
 
-    fun quietForMs(nowMs: Long = SystemClock.uptimeMillis()): Long {
-        val last = lastUiEventUptimeMs
+    fun quietForMs(displayId: Int = Display.DEFAULT_DISPLAY, nowMs: Long = SystemClock.uptimeMillis()): Long {
+        val last = lastUiEventByDisplay[displayId] ?: 0L
         return if (last <= 0L) Long.MAX_VALUE else (nowMs - last).coerceAtLeast(0L)
+    }
+
+    /** 读取主屏当前最顶层应用包名（轻量，绝不借用虚拟屏活跃窗口）。 */
+    fun activeForegroundPackage(): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val list = runCatching { windowsOnAllDisplays.get(Display.DEFAULT_DISPLAY) }.getOrNull()
+            if (list != null) {
+                for (win in list) {
+                    if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION && (win.isActive || win.isFocused)) {
+                        val pkg = win.root?.packageName?.toString().orEmpty()
+                        if (pkg.isNotEmpty()) return pkg
+                    }
+                }
+                for (win in list) {
+                    if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        val pkg = win.root?.packageName?.toString().orEmpty()
+                        if (pkg.isNotEmpty()) return pkg
+                    }
+                }
+            }
+        }
+        val active = runCatching { rootInActiveWindow }.getOrNull() ?: return ""
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && active.window?.displayId != Display.DEFAULT_DISPLAY) {
+            return ""
+        }
+        return active.packageName?.toString().orEmpty()
+    }
+
+    fun startForegroundIntent(intent: Intent): Boolean = runCatching {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
+        true
+    }.getOrDefault(false)
+
+    fun performSystemKey(key: String): Boolean {
+        val action = when (key.uppercase()) {
+            "BACK" -> GLOBAL_ACTION_BACK
+            "HOME" -> GLOBAL_ACTION_HOME
+            "RECENTS" -> GLOBAL_ACTION_RECENTS
+            "NOTIFICATIONS" -> GLOBAL_ACTION_NOTIFICATIONS
+            "QUICK_SETTINGS" -> GLOBAL_ACTION_QUICK_SETTINGS
+            else -> return false
+        }
+        return performGlobalAction(action)
+    }
+
+    fun performImeEnter(displayId: Int): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        val focused = runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull() ?: return false
+        if (focused.window?.displayId != displayId) return false
+        return focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+    }
+
+    /** 在主屏顶部展示极窄提示胶囊与一键停止按钮（使用 TYPE_ACCESSIBILITY_OVERLAY，无需额外悬浮窗权限；视图与回调统一在主线程更新）。 */
+    fun showForegroundBanner(label: String, onStop: () -> Unit) {
+        mainHandler.post {
+            fgStopCallback = onStop
+            val existing = fgBannerLabel
+            if (existing != null && fgBannerView != null) {
+                existing.text = "Akashic 前台 · $label"
+                return@post
+            }
+            runCatching {
+                val wm = getSystemService(WindowManager::class.java) ?: return@post
+                fun dp(v: Float): Int = TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics,
+                ).toInt()
+                val container = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12f), dp(6f), dp(8f), dp(6f))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(999f).toFloat()
+                        setColor(Color.argb(232, 20, 24, 32))
+                        setStroke(dp(1.5f), Color.rgb(0x3B, 0x82, 0xF6))
+                    }
+                }
+                val text = TextView(this).apply {
+                    this.text = "Akashic 前台 · $label"
+                    setTextColor(Color.rgb(238, 240, 246))
+                    textSize = 12f
+                    maxLines = 1
+                }
+                val stopBtn = TextView(this).apply {
+                    this.text = "停止"
+                    setTextColor(Color.WHITE)
+                    textSize = 12f
+                    setPadding(dp(10f), dp(3f), dp(10f), dp(3f))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(999f).toFloat()
+                        setColor(Color.rgb(0xDC, 0x26, 0x26))
+                    }
+                    setOnClickListener {
+                        val cb = fgStopCallback
+                        hideForegroundBanner()
+                        cb?.invoke()
+                    }
+                }
+                container.addView(text, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { marginEnd = dp(10f) })
+                container.addView(stopBtn)
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.END
+                    x = dp(12f)
+                    y = dp(42f)
+                }
+                wm.addView(container, params)
+                fgBannerView = container
+                fgBannerLabel = text
+            }
+        }
+    }
+
+    fun hideForegroundBanner() {
+        mainHandler.post {
+            fgStopCallback = null
+            val view = fgBannerView ?: return@post
+            fgBannerView = null
+            fgBannerLabel = null
+            runCatching { getSystemService(WindowManager::class.java)?.removeView(view) }
+        }
     }
 
     /** 轻量计算目标显示器的可见节点树 FNV-1a 64-bit 指纹，用于动态等待稳定性。 */
@@ -73,7 +239,9 @@ open class AkashicAccessibilityService : AccessibilityService() {
             }
         }
         if (roots.isEmpty() && targetDisplayId == Display.DEFAULT_DISPLAY) {
-            rootInActiveWindow?.let { roots.add(it) }
+            rootInActiveWindow?.takeIf {
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.R || it.window?.displayId == Display.DEFAULT_DISPLAY
+            }?.let { roots.add(it) }
         }
 
         var hash = -3750763034362895579L // FNV-1a 64-bit offset basis
@@ -127,9 +295,11 @@ open class AkashicAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
+        hideForegroundBanner()
         if (instance === this) instance = null
         screenshotExecutor.shutdownNow()
         ShellStatus.notifyChanged()
+        PhoneBridgeController.notifyStateChanged()
         super.onDestroy()
     }
 
@@ -160,7 +330,9 @@ open class AkashicAccessibilityService : AccessibilityService() {
             }
         }
         if (roots.isEmpty() && targetDisplayId == Display.DEFAULT_DISPLAY) {
-            rootInActiveWindow?.let { root ->
+            rootInActiveWindow?.takeIf {
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.R || it.window?.displayId == Display.DEFAULT_DISPLAY
+            }?.let { root ->
                 roots.add(root)
             }
         }
@@ -261,10 +433,43 @@ open class AkashicAccessibilityService : AccessibilityService() {
     }
 
     fun captureScreenshotPng(displayId: Int): CapturedScreenshot? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return when (val outcome = captureScreenshotOutcome(displayId)) {
+            is ScreenshotOutcome.Ok -> outcome.screenshot
+            ScreenshotOutcome.SecureWindow -> null
+            is ScreenshotOutcome.Failed -> throw IllegalStateException(outcome.message)
+        }
+    }
+
+    /** 支持 1 秒截屏节流前置等待与 FLAG_SECURE 优雅降级。 */
+    fun captureScreenshotOutcome(displayId: Int): ScreenshotOutcome {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return ScreenshotOutcome.Failed(-1, "PHONE_SCREENSHOT_FAILED: 需要 Android 11+")
+        }
+        repeat(2) { attempt ->
+            val sinceLast = SystemClock.uptimeMillis() - lastScreenshotAttemptMs
+            if (lastScreenshotAttemptMs > 0L && sinceLast in 0L until SCREENSHOT_MIN_INTERVAL_MS) {
+                SystemClock.sleep(SCREENSHOT_MIN_INTERVAL_MS - sinceLast + 50L)
+            }
+            val result = takeScreenshotOnce(displayId)
+            if (result is ScreenshotOutcome.Failed &&
+                result.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT &&
+                attempt == 0
+            ) {
+                SystemClock.sleep(SCREENSHOT_MIN_INTERVAL_MS)
+                return@repeat
+            }
+            return result
+        }
+        return ScreenshotOutcome.Failed(
+            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT,
+            "PHONE_SCREENSHOT_FAILED: code=$ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT",
+        )
+    }
+
+    private fun takeScreenshotOnce(displayId: Int): ScreenshotOutcome {
+        lastScreenshotAttemptMs = SystemClock.uptimeMillis()
         val latch = CountDownLatch(1)
-        val ref = AtomicReference<CapturedScreenshot?>(null)
-        val failure = AtomicReference<RuntimeException?>(null)
+        val outcome = AtomicReference<ScreenshotOutcome?>(null)
         try {
             takeScreenshot(
                 displayId,
@@ -280,12 +485,12 @@ open class AkashicAccessibilityService : AccessibilityService() {
                                     try {
                                         val out = ByteArrayOutputStream()
                                         check(sw.compress(Bitmap.CompressFormat.PNG, 90, out)) { "无障碍截图 PNG 编码失败" }
-                                        ref.set(CapturedScreenshot(out.toByteArray(), screenshot.timestamp))
+                                        outcome.set(ScreenshotOutcome.Ok(CapturedScreenshot(out.toByteArray(), screenshot.timestamp)))
                                     } finally { sw.recycle() }
                                 }
                             }
                         } catch (error: RuntimeException) {
-                            failure.set(error)
+                            outcome.set(ScreenshotOutcome.Failed(-2, error.message ?: "PHONE_SCREENSHOT_FAILED"))
                         } finally {
                             buffer.close()
                             latch.countDown()
@@ -293,20 +498,27 @@ open class AkashicAccessibilityService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        failure.set(IllegalStateException("PHONE_SCREENSHOT_FAILED: code=$errorCode"))
+                        // Android 14+ ERROR_TAKE_SCREENSHOT_SECURE_WINDOW = 6
+                        if (errorCode == 6) {
+                            outcome.set(ScreenshotOutcome.SecureWindow)
+                        } else {
+                            outcome.set(ScreenshotOutcome.Failed(errorCode, "PHONE_SCREENSHOT_FAILED: code=$errorCode"))
+                        }
                         latch.countDown()
                     }
                 },
             )
-            latch.await(5, TimeUnit.SECONDS)
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                return ScreenshotOutcome.Failed(-3, "PHONE_SCREENSHOT_FAILED: 无障碍截图超时")
+            }
         } catch (error: RuntimeException) {
-            throw IllegalStateException("PHONE_SCREENSHOT_FAILED: ${error.message}", error)
+            return ScreenshotOutcome.Failed(-4, "PHONE_SCREENSHOT_FAILED: ${error.message}")
         }
-        failure.get()?.let { throw it }
-        return ref.get()
+        return outcome.get() ?: ScreenshotOutcome.Failed(-5, "PHONE_SCREENSHOT_FAILED: 未收到截图结果")
     }
 
     companion object {
+        private const val SCREENSHOT_MIN_INTERVAL_MS = 1_050L
         @Volatile var instance: AkashicAccessibilityService? = null
             private set
     }
