@@ -473,6 +473,14 @@ object DeviceEventBroker {
     private val writer = Executors.newSingleThreadExecutor { r -> Thread(r, "InteractionOutbox").apply { isDaemon = true } }
     private val pendingArchive = java.util.concurrent.atomic.AtomicBoolean()
 
+    private val captured = java.util.concurrent.atomic.AtomicLong()
+    internal fun interactionStats(): String {
+        val pending = db?.readableDatabase?.rawQuery(
+            "SELECT COUNT(*) FROM outbox WHERE adapter='interaction'", null
+        )?.use { if (it.moveToFirst()) it.getLong(0) else null }
+        return "capturedSinceStart=${captured.get()} pending=$pending"
+    }
+
     internal fun recordInteraction(pkg: String, kind: String, payload: JSONObject) {
         val prefs = appContext?.let { ShellPrefs(it) } ?: return
         val server = prefs.serverUrl ?: return
@@ -483,7 +491,9 @@ object DeviceEventBroker {
                 "ui:${UUID.randomUUID()}", now, "interaction", kind, "", pkg, kind,
                 payload.optString("control", payload.optString("control_id", kind)), payload, "batch", server,
             )
-            if (inserted && pendingArchive.compareAndSet(false, true)) {
+            if (!inserted) return@execute
+            captured.incrementAndGet()
+            if (pendingArchive.compareAndSet(false, true)) {
                 ioExecutor.schedule({
                     pendingArchive.set(false)
                     if (PhoneBridgeController.acceptsInteractions(server)) flushAsync("interaction")
@@ -492,15 +502,19 @@ object DeviceEventBroker {
         }
     }
 
-    fun discardPending(pkg: String, all: Boolean) {
+    // null when leaving blacklist mode: keep only still-authorized individual opt-ins.
+    fun discardPending(pkg: String?, all: Boolean) {
         writer.execute {
             val database = db?.writableDatabase ?: return@execute
+            val prefs = appContext?.let { ShellPrefs(it) } ?: return@execute
             val ids = mutableListOf<String>()
             val where = if (all) "" else " WHERE adapter='interaction'"
             database.rawQuery("SELECT event_id, payload_json FROM outbox$where", null).use { cursor ->
                 while (cursor.moveToNext()) {
                     val data = runCatching { JSONObject(cursor.getString(1)) }.getOrNull() ?: continue
-                    if (data.optString("package_name") == pkg) ids.add(cursor.getString(0))
+                    val source = data.optString("package_name")
+                    val discard = if (pkg == null) !prefs.records(source) else source.substringBefore(':') == pkg
+                    if (discard) ids.add(cursor.getString(0))
                 }
             }
             deleteRows(database, ids)

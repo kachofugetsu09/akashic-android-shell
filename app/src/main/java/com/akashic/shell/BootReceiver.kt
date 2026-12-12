@@ -12,6 +12,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) ShellPrefs(context).startOwnerTrial()
                 if (NotifyService.shouldRun(context)) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         startAfterBroadcast(context, intent.action)

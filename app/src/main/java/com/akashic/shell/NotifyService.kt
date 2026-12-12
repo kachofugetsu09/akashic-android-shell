@@ -36,6 +36,13 @@ class NotifyService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun dump(fd: java.io.FileDescriptor, writer: java.io.PrintWriter, args: Array<out String>) {
+        val ready = prefs.serverUrl?.let { PhoneBridgeController.acceptsInteractions(it) } == true
+        writer.println("interactions: defaultRecord=${prefs.defaultRecord} blocked=${prefs.blockedCount} " +
+            "control=${prefs.phoneUseEnabled} accessibility=${AkashicAccessibilityService.instance != null} " +
+            "archiveReady=$ready ${DeviceEventBroker.interactionStats()}")
+    }
+
     override fun onCreate() {
         super.onCreate()
         prefs = ShellPrefs(this)
@@ -240,7 +247,9 @@ class NotifyService : Service() {
 
     private fun ongoingNotification(): Notification {
         val notification = Notifications.ongoing(this, ShellStatus.connection)
-        return if (!notificationsEnabled && prefs.phoneUseEnabled) {
+        return if (prefs.defaultRecord && prefs.phoneUseEnabled) {
+            Notification.Builder.recoverBuilder(this, notification).setSubText("操作记录 · 黑名单模式").build()
+        } else if (!notificationsEnabled && prefs.phoneUseEnabled) {
             Notification.Builder.recoverBuilder(this, notification).setContentText("后台手机控制已启用").build()
         } else notification
     }

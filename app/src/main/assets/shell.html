@@ -239,10 +239,14 @@
         <div class="text"><div class="title">操作记录与屏蔽</div><div class="sub" id="archive-status"></div></div>
         <button type="button" class="small" id="event-toggle" aria-controls="event-options" aria-expanded="false">管理</button>
       </div>
+      <div class="row">
+        <div class="text"><div class="title">黑名单模式</div><div class="sub">默认记录普通应用，包括新安装的应用。飞书等工作应用始终屏蔽。</div></div>
+        <label class="switch"><input id="event-default" type="checkbox" aria-label="黑名单模式"><span></span></label>
+      </div>
       <div id="event-options" hidden>
         <div class="row"><div class="text">
-          <div class="sub">默认只按原订阅收集通知、媒体等事件。选「记录操作」会额外把主屏点击、滚动、控件标识和部分状态发到当前服务器保存，不记录输入内容或截图。</div>
-          <div class="sub" style="margin-top:8px">「屏蔽事件」拦截该应用的事件并清除待发记录，不删除已上传数据。飞书等工作应用始终屏蔽。请勿为工作或混用应用开启记录。</div>
+          <div class="sub">记录主屏点击、滚动、控件标识和部分状态，同步到当前服务器。不记录输入内容或截图。关闭黑名单模式后恢复逐应用授权。</div>
+          <div class="sub" style="margin-top:8px">「屏蔽事件」拦截该应用的事件并清除待发记录，不删除已上传数据。混用应用无法区分工作场景，请手动屏蔽。</div>
           <input type="text" id="event-search" aria-label="查找应用" placeholder="搜索应用或包名">
         </div></div>
         <div id="event-apps"></div>
@@ -496,7 +500,9 @@
     $("st-battery-sub").textContent = state.batteryUnrestricted ? "不受限制，后台连接更稳定" : "受电池优化限制，后台可能断开";
     $("st-battery").textContent = state.batteryUnrestricted ? "管理" : "允许";
     $("st-phone-toggle").checked = !!state.phoneUseEnabled;
-    $("archive-status").textContent = !state.phoneUseEnabled || !state.accessibilityEnabled ? "需开启手机控制和无障碍" : state.archiveReady ? "仅记录选中的应用 · 批量同步" : "操作记录待连接新版服务端";
+    $("event-default").checked = !!state.defaultRecord;
+    var policy = state.defaultRecord ? "黑名单外默认记录" : "仅记录指定应用";
+    $("archive-status").textContent = !state.phoneUseEnabled || !state.accessibilityEnabled ? "需开启手机控制和无障碍" : policy + (state.archiveReady ? " · 批量同步" : " · 等待归档连接");
     $("st-fg-toggle").checked = state.foregroundControlEnabled !== false;
     var phoneDot = "dot";
     var phoneLabel = "已关闭";
@@ -603,6 +609,10 @@
   $("ob-done").addEventListener("click", function () { shell.finishOnboarding(state.permission === "granted"); });
   $("ob-skip").addEventListener("click", function () { shell.finishOnboarding(state.permission === "granted" && state.notificationsWanted !== false); });
 
+  $("event-default").onchange = function () {
+    if (!$("event-options").hidden) $("event-toggle").click();
+    shell.setDefaultRecord(this.checked);
+  };
   $("event-toggle").addEventListener("click", function () {
     var options = $("event-options");
     options.hidden = !options.hidden;
@@ -625,7 +635,7 @@
         mode.add(new Option("始终屏蔽", "locked"));
         mode.disabled = true;
       } else {
-        mode.add(new Option("默认", "normal"));
+        if (!state.defaultRecord) mode.add(new Option("仅原订阅", "normal"));
         mode.add(new Option("记录操作", "record"));
         mode.add(new Option("屏蔽事件", "blocked"));
         mode.onchange = function () { shell.setEventMode(app.package, mode.value); };

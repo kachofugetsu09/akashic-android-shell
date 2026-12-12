@@ -21,6 +21,7 @@ interface PanelHost {
     fun setNotifications(enable: Boolean)
     fun setPhoneUse(enable: Boolean)
     fun setForegroundControl(enable: Boolean)
+    fun setDefaultRecord(enabled: Boolean)
     fun eventApps(): String
     fun setEventMode(pkg: String, mode: String)
     fun openAccessibilitySettings()
@@ -51,6 +52,7 @@ class PanelBridge(private val host: PanelHost) {
     @JavascriptInterface fun setNotifications(enable: Boolean) = post { host.setNotifications(enable) }
     @JavascriptInterface fun setPhoneUse(enable: Boolean) = post { host.setPhoneUse(enable) }
     @JavascriptInterface fun setForegroundControl(enable: Boolean) = post { host.setForegroundControl(enable) }
+    @JavascriptInterface fun setDefaultRecord(enabled: Boolean) = post { host.setDefaultRecord(enabled) }
     @JavascriptInterface fun eventApps(): String = host.eventApps()
     @JavascriptInterface fun setEventMode(pkg: String, mode: String) = post { host.setEventMode(pkg, mode) }
     @JavascriptInterface fun openAccessibilitySettings() = post { host.openAccessibilitySettings() }

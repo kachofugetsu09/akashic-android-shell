@@ -6,13 +6,18 @@ internal object EventPrivacy {
         "com.ss.android.lark", "com.larksuite.suite", "com.bytedance.lark",
         "com.volcengine.corplink", "com.arraynetworks.authentication",
         "com.tencent.wework", "com.alibaba.android.rimet", "com.microsoft.teams",
+        "com.didi.es.psngr", "com.tencent.wemeet.app", "com.azure.authenticator",
+        "com.google.android.apps.authenticator2",
     )
     fun locked(pkg: String) = protected.any { pkg == it || pkg.startsWith("$it.") || pkg.startsWith("$it:") }
 
-    fun mode(pkg: String, blocked: Set<String>, allowed: Set<String>): String = when {
+    fun blocked(pkg: String, denied: Set<String>) = pkg.substringBefore(':') in denied || locked(pkg)
+
+    fun mode(pkg: String, denied: Set<String>, allowed: Set<String>, defaultRecord: Boolean): String = when {
         locked(pkg) -> "locked"
-        pkg in blocked -> "blocked"
-        pkg in allowed -> "record"
+        pkg.substringBefore(':') in denied -> "blocked"
+        pkg.isBlank() -> "normal"
+        defaultRecord || pkg in allowed -> "record"
         else -> "normal"
     }
 
