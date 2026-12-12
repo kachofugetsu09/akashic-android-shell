@@ -243,9 +243,17 @@
         <div class="text"><div class="title">黑名单模式</div><div class="sub">默认记录普通应用，包括新安装的应用。飞书等工作应用始终屏蔽。</div></div>
         <label class="switch"><input id="event-default" type="checkbox" aria-label="黑名单模式"><span></span></label>
       </div>
+      <div class="row">
+        <div class="text"><div class="title">补充内容线索</div><div class="sub">仅对已授权的起点、B 站记录书名、视频标题、搜索结果页标题和定时读数；X 首页仅记录能识别的帖子链接编号。关闭会清除待发线索。</div></div>
+        <label class="switch"><input id="event-details" type="checkbox" aria-label="补充内容线索"><span></span></label>
+      </div>
+      <div class="row"><div class="text"><div class="title">同步诊断</div>
+        <div class="sub" id="capture-summary" style="white-space:pre-line"></div>
+        <div class="sub">确认后移出手机。待发最多 1,000 条，满 24 小时在刷新时清理；服务器保留新交互 30 天。</div>
+      </div></div>
       <div id="event-options" hidden>
         <div class="row"><div class="text">
-          <div class="sub">记录主屏点击、滚动、控件标识和部分状态，同步到当前服务器。不记录输入内容或截图。关闭黑名单模式后恢复逐应用授权。</div>
+          <div class="sub">记录主屏点击、滚动、控件标识和部分状态，同步到当前服务器。不记录输入框或截图。关闭黑名单模式后恢复逐应用授权。</div>
           <div class="sub" style="margin-top:8px">「屏蔽事件」拦截该应用的事件并清除待发记录，不删除已上传数据。混用应用无法区分工作场景，请手动屏蔽。</div>
           <input type="text" id="event-search" aria-label="查找应用" placeholder="搜索应用或包名">
         </div></div>
@@ -501,6 +509,8 @@
     $("st-battery").textContent = state.batteryUnrestricted ? "管理" : "允许";
     $("st-phone-toggle").checked = !!state.phoneUseEnabled;
     $("event-default").checked = !!state.defaultRecord;
+    $("event-details").checked = !!state.details;
+    $("capture-summary").textContent = "当前待发 " + shell.pendingInteractions() + " 条\n" + (state.captureSummary || "暂无统计");
     var policy = state.defaultRecord ? "黑名单外默认记录" : "仅记录指定应用";
     $("archive-status").textContent = !state.phoneUseEnabled || !state.accessibilityEnabled ? "需开启手机控制和无障碍" : policy + (state.archiveReady ? " · 批量同步" : " · 等待归档连接");
     $("st-fg-toggle").checked = state.foregroundControlEnabled !== false;
@@ -609,6 +619,7 @@
   $("ob-done").addEventListener("click", function () { shell.finishOnboarding(state.permission === "granted"); });
   $("ob-skip").addEventListener("click", function () { shell.finishOnboarding(state.permission === "granted" && state.notificationsWanted !== false); });
 
+  $("event-details").onchange = function () { shell.setDetails(this.checked); };
   $("event-default").onchange = function () {
     if (!$("event-options").hidden) $("event-toggle").click();
     shell.setDefaultRecord(this.checked);

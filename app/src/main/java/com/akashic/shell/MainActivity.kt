@@ -204,6 +204,8 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         .put("phoneUseEnabled", prefs.phoneUseEnabled)
         .put("foregroundControlEnabled", prefs.foregroundControlEnabled)
         .put("defaultRecord", prefs.defaultRecord)
+        .put("details", prefs.details)
+        .put("captureSummary", CaptureStats.summary())
         .put("archiveReady", prefs.serverUrl?.let { PhoneBridgeController.acceptsInteractions(it) } == true)
         .put("phoneConnected", PhoneBridgeController.connected)
         .put("phoneConnectionError", PhoneBridgeController.connectionError ?: "")
@@ -389,6 +391,14 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
     override fun setForegroundControl(enable: Boolean) {
         prefs.setForegroundControlEnabled(enable)
         PhoneBridgeController.notifyStateChanged()
+        refreshPanel()
+    }
+
+    override fun setDetails(enabled: Boolean) {
+        if (panelMode != PanelMode.SETTINGS) return
+        prefs.setDetails(enabled)
+        if (!enabled) DeviceEventBroker.withdrawDetails()
+        NotifyService.sync(this)
         refreshPanel()
     }
 

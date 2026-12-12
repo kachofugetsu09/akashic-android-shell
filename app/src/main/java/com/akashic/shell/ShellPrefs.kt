@@ -20,6 +20,10 @@ class ShellPrefs(context: Context) {
     private val ownPackage = context.packageName
     private val bound get() = serverUrl?.let { it == prefs.getString("interaction_server", null) } == true
     val defaultRecord get() = bound && prefs.getBoolean(KEY_DEFAULT_RECORD, false)
+    val details get() = bound && prefs.getBoolean("player_details", BuildConfig.OWNER_INTERACTION_TRIAL && defaultRecord)
+    fun setDetails(enabled: Boolean) = synchronized(prefs) {
+        if (bound) prefs.edit().putBoolean("player_details",enabled).apply()
+    }
     val blockedCount get() = blocked.size
     fun eventMode(pkg: String) = EventPrivacy.mode(pkg, blocked, recorded, defaultRecord)
     fun blocks(pkg: String) = EventPrivacy.blocked(pkg, blocked)
@@ -52,7 +56,7 @@ class ShellPrefs(context: Context) {
     // Activity 与 Service 共用同一个 SharedPreferences 锁，切换地址与保存进度不能交错。
     fun selectServer(url: String, autoConnect: Boolean) = synchronized(prefs) {
         val edit = prefs.edit().putString(KEY_SERVER, url).putBoolean(KEY_AUTO_CONNECT, autoConnect)
-        if (url != serverUrl) edit.remove(KEY_CURSOR).putBoolean(KEY_DEFAULT_RECORD, false).remove("interaction_apps").remove("interaction_server")
+        if (url != serverUrl) edit.remove(KEY_CURSOR).putBoolean("player_details",false).putBoolean(KEY_DEFAULT_RECORD, false).remove("interaction_apps").remove("interaction_server")
         check(edit.commit()) { "服务器地址保存失败" }
     }
 

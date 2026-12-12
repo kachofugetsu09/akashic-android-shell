@@ -644,7 +644,8 @@ object PhoneBridgeController {
                                     check(welcome.optString("device_id") == deviceId(context)) { "服务端 welcome 的设备身份不匹配" }
                                     synchronized(this) {
                                         if (runToken !== token || activeConnection !== conn) return false
-                                        owner = ConnectionOwner(server, id, welcome.optBoolean("interaction_archive", false))
+                                        owner = ConnectionOwner(server, id, welcome.optBoolean("interaction_archive", false) &&
+                                            welcome.optInt("interaction_ack") == 2 && welcome.optInt("interaction_days") == 30)
                                         activeOwner = owner
                                         connectionError = null
                                     }

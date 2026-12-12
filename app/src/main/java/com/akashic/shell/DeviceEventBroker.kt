@@ -473,25 +473,31 @@ object DeviceEventBroker {
     private val writer = Executors.newSingleThreadExecutor { r -> Thread(r, "InteractionOutbox").apply { isDaemon = true } }
     private val pendingArchive = java.util.concurrent.atomic.AtomicBoolean()
 
+    private val runId = UUID.randomUUID().toString()
+    private val sequence = java.util.concurrent.atomic.AtomicLong()
     private val captured = java.util.concurrent.atomic.AtomicLong()
+    internal fun pendingInteractions(): Long? = db?.readableDatabase?.rawQuery(
+        "SELECT COUNT(*) FROM outbox WHERE adapter='interaction'", null
+    )?.use { if (it.moveToFirst()) it.getLong(0) else null }
+
     internal fun interactionStats(): String {
-        val pending = db?.readableDatabase?.rawQuery(
-            "SELECT COUNT(*) FROM outbox WHERE adapter='interaction'", null
-        )?.use { if (it.moveToFirst()) it.getLong(0) else null }
-        return "capturedSinceStart=${captured.get()} pending=$pending"
+        val pending = pendingInteractions()
+        return "capturedSinceStart=${captured.get()} pending=$pending run=$runId\n    ${CaptureStats.dump()}"
     }
 
-    internal fun recordInteraction(pkg: String, kind: String, payload: JSONObject) {
+    internal fun recordInteraction(pkg: String, kind: String, payload: JSONObject, uptime: Long = SystemClock.uptimeMillis()) {
         val prefs = appContext?.let { ShellPrefs(it) } ?: return
         val server = prefs.serverUrl ?: return
-        val now = System.currentTimeMillis()
+        val now = System.currentTimeMillis() - (SystemClock.uptimeMillis() - uptime).coerceIn(0L, 60_000L)
+        val seq = sequence.incrementAndGet()
+        payload.put("run", runId).put("seq", seq).put("uptime_ms", uptime)
         writer.execute {
-            if (!prefs.records(pkg) || prefs.serverUrl != server) return@execute
+            if (!prefs.records(pkg) || prefs.serverUrl != server || (payload.optBoolean("detail") && !prefs.details)) return@execute
             val inserted = enqueueEvent(
-                "ui:${UUID.randomUUID()}", now, "interaction", kind, "", pkg, kind,
+                "ui2:$runId:$seq", now, "interaction", kind, "", pkg, kind,
                 payload.optString("control", payload.optString("control_id", kind)), payload, "batch", server,
             )
-            if (!inserted) return@execute
+            if (!inserted) { CaptureStats.failed.incrementAndGet(); return@execute }
             captured.incrementAndGet()
             if (pendingArchive.compareAndSet(false, true)) {
                 ioExecutor.schedule({
@@ -518,6 +524,19 @@ object DeviceEventBroker {
                 }
             }
             deleteRows(database, ids)
+        }
+    }
+
+    private fun expirePending(db: SQLiteDatabase) {
+        val count = db.delete("outbox", "adapter='interaction' AND created_at_ms <= ?",
+            arrayOf((System.currentTimeMillis() - ArchivePolicy.MAX_AGE).toString()))
+        CaptureStats.expired.addAndGet(count.toLong())
+    }
+
+    fun withdrawDetails() {
+        writer.execute {
+            val database = db?.writableDatabase ?: return@execute
+            database.delete("outbox", "adapter='interaction' AND payload_json LIKE ?", arrayOf("%\"detail\":true%"))
         }
     }
 
@@ -606,6 +625,8 @@ object DeviceEventBroker {
             .put("summary", summary.take(1000))
             .put("payload", payload)
 
+        val encoded = full.toString()
+        if (adapter == "interaction" && encoded.toByteArray().size > ArchivePolicy.MAX_BYTES) return false
         val inserted = runCatching {
             helper.writableDatabase.let { wdb ->
                 val cv = ContentValues().apply {
@@ -614,18 +635,19 @@ object DeviceEventBroker {
                     put("adapter", adapter)
                     put("rule_id", ruleId)
                     put("delivery", delivery)
-                    put("payload_json", full.toString())
+                    put("payload_json", encoded)
                     put("created_at_ms", System.currentTimeMillis())
                 }
                 val rowId = wdb.insertWithOnConflict("outbox", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
                 if (rowId >= 0L) {
                     runCatching {
                         val bucket = if (adapter == "interaction") "adapter='interaction'" else "adapter!='interaction'"
-                        wdb.execSQL(
-                            "DELETE FROM outbox WHERE rowid IN (SELECT rowid FROM outbox WHERE $bucket ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
-                            arrayOf(MAX_OUTBOX_ROWS)
-                        )
+                        val removed = wdb.delete("outbox",
+                            "rowid IN (SELECT rowid FROM outbox WHERE $bucket ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
+                            arrayOf(MAX_OUTBOX_ROWS.toString()))
+                        if (adapter == "interaction") CaptureStats.overflow.addAndGet(removed.toLong())
                     }.onFailure {
+                        CaptureStats.failed.incrementAndGet()
                         Log.w(TAG, "trim outbox failed", it)
                     }
                 }
@@ -654,7 +676,12 @@ object DeviceEventBroker {
         }
     }
 
-    internal fun flushNow(reason: String): Boolean {
+    private val flushLock = Any()
+    internal fun flushNow(reason: String): Boolean = synchronized(flushLock) {
+        flushBatch(reason).also { if (!it) CaptureStats.uploadFailures.incrementAndGet() }
+    }
+
+    private fun flushBatch(reason: String): Boolean {
         val ctx = appContext ?: return false
         val server = ShellPrefs(ctx).serverUrl ?: return false
         val helper = db ?: return false
@@ -667,6 +694,7 @@ object DeviceEventBroker {
         }
 
         val prefs = ShellPrefs(ctx)
+        expirePending(helper.writableDatabase)
         val canArchive = PhoneBridgeController.acceptsInteractions(server)
         val where = if (canArchive) "" else " WHERE adapter != 'interaction'"
         val discard = mutableListOf<String>()
@@ -676,11 +704,17 @@ object DeviceEventBroker {
                 rdb.rawQuery("SELECT event_id, payload_json FROM outbox$where ORDER BY rowid ASC LIMIT 100", null).use { c ->
                     while (c.moveToNext()) {
                         val id = c.getString(0)
-                        val obj = runCatching { JSONObject(c.getString(1)) }.getOrNull() ?: continue
+                        val obj = runCatching { JSONObject(c.getString(1)) }.getOrNull()
+                        if (obj == null) {
+                            CaptureStats.failed.incrementAndGet()
+                            discard.add(id)
+                            continue
+                        }
                         val pkg = obj.optString("package_name")
                         val destination = obj.remove("_destination")
                         if (prefs.blocks(pkg) || (obj.optString("adapter") == "interaction" &&
-                                (!prefs.records(pkg) || destination != server))) {
+                                (!prefs.records(pkg) || destination != server ||
+                                    (obj.optJSONObject("payload")?.optBoolean("detail") == true && !prefs.details)))) {
                             discard.add(id)
                             continue
                         }
@@ -714,7 +748,8 @@ object DeviceEventBroker {
                 if (prefs.serverUrl != server || batch.any { (_, event) ->
                         val pkg = event.optString("package_name")
                         prefs.blocks(pkg) || (event.optString("adapter") == "interaction" &&
-                            (!prefs.records(pkg) || !PhoneBridgeController.acceptsInteractions(server)))
+                            (!prefs.records(pkg) || !PhoneBridgeController.acceptsInteractions(server) ||
+                                (event.optJSONObject("payload")?.optBoolean("detail") == true && !prefs.details)))
                     }) return false
                 conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode
@@ -728,10 +763,26 @@ object DeviceEventBroker {
                 if (resp.has("rules") && resp.optInt("rules_version", 0) > rulesVersion) {
                     applyRules(resp.optInt("rules_version", 1), resp.getJSONArray("rules"))
                 }
-                deleteRows(helper.writableDatabase, batch.map { it.first })
-                if (more) flushAsync("remaining")
-                Log.i(TAG, "Flushed ${batch.size} events ($reason)")
-                true
+                val receipts = resp.optJSONObject("interaction_receipts")
+                val done = batch.mapNotNull { (id, row) ->
+                    if (row.optString("adapter") != "interaction") return@mapNotNull id
+                    CaptureStats.bytes.addAndGet(row.toString().toByteArray().size.toLong())
+                    val status = receipts?.optString(id)
+                    when (ArchivePolicy.activeReceipt(status)) {
+                        true -> {
+                            if (status == "duplicate") CaptureStats.duplicate.incrementAndGet()
+                            else CaptureStats.stored.incrementAndGet()
+                            CaptureStats.lastAck.set(System.currentTimeMillis())
+                        }
+                        false -> CaptureStats.rejected.incrementAndGet()
+                        null -> { CaptureStats.unconfirmed.incrementAndGet(); return@mapNotNull null }
+                    }
+                    id
+                }
+                deleteRows(helper.writableDatabase, done)
+                if (more && done.isNotEmpty()) flushAsync("remaining")
+                Log.i(TAG, "Settled ${done.size}/${batch.size} events ($reason)")
+                done.size == batch.size
             } finally {
                 conn.disconnect()
             }
