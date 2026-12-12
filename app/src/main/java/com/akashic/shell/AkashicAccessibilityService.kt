@@ -63,21 +63,27 @@ open class AkashicAccessibilityService : AccessibilityService() {
         PhoneBridgeController.notifyStateChanged()
     }
 
+    private val eventPrefs by lazy { ShellPrefs(this) }
+    private val interactions = InteractionObserver()
+    private var ignoreUntil = 0L
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val type = event?.eventType ?: return
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+        val pkg = event.packageName?.toString() ?: return
+        if (eventPrefs.blocks(pkg)) return
+        val trackUi = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
             type == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
             type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
-        ) {
-            val now = SystemClock.uptimeMillis()
-            val dispId = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    event.source?.window?.displayId
-                } else null
-            }.getOrNull()
-            if (dispId != null && dispId >= 0) {
-                lastUiEventByDisplay[dispId] = now
+        val record = type != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED && fgStopCallback == null &&
+            event.eventTime > ignoreUntil && eventPrefs.records(pkg)
+        if (!trackUi && !record) return
+        runCatching {
+            val node = event.source ?: return
+            if (trackUi) node.window?.displayId?.takeIf { it >= 0 }?.let { lastUiEventByDisplay[it] = SystemClock.uptimeMillis() }
+            if (record && getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false &&
+                getSystemService(android.os.PowerManager::class.java)?.isInteractive == true) {
+                interactions.observe(event, pkg, node)
             }
         }
     }
@@ -212,6 +218,7 @@ open class AkashicAccessibilityService : AccessibilityService() {
 
     fun hideForegroundBanner() {
         mainHandler.post {
+            if (fgStopCallback != null) ignoreUntil = SystemClock.uptimeMillis() + 1000L
             fgStopCallback = null
             val view = fgBannerView ?: return@post
             fgBannerView = null

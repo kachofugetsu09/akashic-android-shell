@@ -66,9 +66,10 @@ object PhoneBridgeController {
     private val FOREGROUND_SYSTEM_KEYS = setOf("BACK", "HOME", "RECENTS", "NOTIFICATIONS", "QUICK_SETTINGS")
     private val NO_CHANGE_SCREENSHOT = setOf(PhoneAction.TAP, PhoneAction.SWIPE, PhoneAction.SCROLL, PhoneAction.BACK, PhoneAction.PRESS_KEY)
 
-    private data class ConnectionOwner(val server: String, val connectionId: String)
+    private data class ConnectionOwner(val server: String, val connectionId: String, val interactions: Boolean)
 
     @Volatile private var activeOwner: ConnectionOwner? = null
+    fun acceptsInteractions(server: String) = activeOwner?.let { it.server == server && it.interactions } == true
     val connected: Boolean get() = activeOwner != null
     @Volatile var connectionError: String? = null
         private set
@@ -583,7 +584,7 @@ object PhoneBridgeController {
             .put("default_display_target", defaultTarget)
             .put("main_screen_interactive", mainInteractive)
             .put("main_screen_locked", mainLocked)
-            .put("main_foreground_package", mainFgPkg)
+            .put("main_foreground_package", mainFgPkg.takeUnless { prefs.blocks(it) }.orEmpty())
     }
 
     fun notifyStateChanged() {
@@ -643,7 +644,7 @@ object PhoneBridgeController {
                                     check(welcome.optString("device_id") == deviceId(context)) { "服务端 welcome 的设备身份不匹配" }
                                     synchronized(this) {
                                         if (runToken !== token || activeConnection !== conn) return false
-                                        owner = ConnectionOwner(server, id)
+                                        owner = ConnectionOwner(server, id, welcome.optBoolean("interaction_archive", false))
                                         activeOwner = owner
                                         connectionError = null
                                     }
@@ -1289,7 +1290,7 @@ object PhoneBridgeController {
     }
 
     /** 桌面可启动应用的名称与包名，名称随手机语言，供 Agent 按名字打开应用。 */
-    private fun launcherApps(context: Context): JSONArray {
+    internal fun launcherApps(context: Context): JSONArray {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val labels = LinkedHashMap<String, String>()

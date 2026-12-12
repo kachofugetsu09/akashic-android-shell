@@ -15,6 +15,20 @@ class ShellPrefs(context: Context) {
     val notificationAsked: Boolean get() = prefs.getBoolean(KEY_ASKED, false)
     val phoneUseEnabled: Boolean get() = prefs.getBoolean(KEY_PHONE_USE, true)
     val foregroundControlEnabled: Boolean get() = prefs.getBoolean(KEY_FOREGROUND_CONTROL, true)
+    private val blocked get() = prefs.getStringSet("blocked_event_apps", emptySet()).orEmpty()
+    private val recorded get() = prefs.getStringSet("interaction_apps", emptySet()).orEmpty()
+    fun eventMode(pkg: String) = EventPrivacy.mode(pkg, blocked, recorded)
+    fun blocks(pkg: String) = EventPrivacy.locked(pkg) || pkg in blocked
+    fun records(pkg: String) = phoneUseEnabled && prefs.getString("interaction_server", null) == serverUrl &&
+        serverUrl != null && eventMode(pkg) == "record"
+
+    fun setEventMode(pkg: String, mode: String) = synchronized(prefs) {
+        if (pkg.isBlank() || EventPrivacy.locked(pkg) || mode !in setOf("blocked", "normal", "record")) return@synchronized
+        prefs.edit().putStringSet("blocked_event_apps", if (mode == "blocked") blocked + pkg else blocked - pkg)
+            .putStringSet("interaction_apps", if (mode == "record") recorded + pkg else recorded - pkg)
+            .putString("interaction_server", serverUrl).apply()
+    }
+
     val adbPaired: Boolean get() = prefs.getBoolean(KEY_ADB_PAIRED, false)
     val lastAdbConnectPort: Int get() = prefs.getInt(KEY_ADB_PORT, 0)
     val navHandleAssistEnabled: Boolean get() = prefs.getBoolean(KEY_NAV_HANDLE_ASSIST, false)
@@ -23,7 +37,7 @@ class ShellPrefs(context: Context) {
     // Activity 与 Service 共用同一个 SharedPreferences 锁，切换地址与保存进度不能交错。
     fun selectServer(url: String, autoConnect: Boolean) = synchronized(prefs) {
         val edit = prefs.edit().putString(KEY_SERVER, url).putBoolean(KEY_AUTO_CONNECT, autoConnect)
-        if (url != serverUrl) edit.remove(KEY_CURSOR)
+        if (url != serverUrl) edit.remove(KEY_CURSOR).remove("interaction_apps").remove("interaction_server")
         check(edit.commit()) { "服务器地址保存失败" }
     }
 
