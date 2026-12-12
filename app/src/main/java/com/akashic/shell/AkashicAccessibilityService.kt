@@ -54,7 +54,7 @@ open class AkashicAccessibilityService : AccessibilityService() {
     @Volatile private var lastScreenshotAttemptMs: Long = 0L
     private var fgBannerView: View? = null
     private var fgBannerLabel: TextView? = null
-    private var fgStopCallback: (() -> Unit)? = null
+    @Volatile private var fgStopCallback: (() -> Unit)? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -63,23 +63,43 @@ open class AkashicAccessibilityService : AccessibilityService() {
         PhoneBridgeController.notifyStateChanged()
     }
 
+    private val eventPrefs by lazy { ShellPrefs(this) }
+    @Volatile private var ignoreUntil = 0L
+    private fun readable() = fgStopCallback == null && SystemClock.uptimeMillis() > ignoreUntil &&
+        getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false &&
+        getSystemService(android.os.PowerManager::class.java)?.isInteractive == true
+    private val interactions by lazy {
+        InteractionObserver(eventPrefs, ::readable) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                getRootInActiveWindow(AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_BREADTH_FIRST)
+            } else rootInActiveWindow
+        }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val type = event?.eventType ?: return
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+        val pkg = event.packageName?.toString() ?: return
+        if (eventPrefs.blocks(pkg)) { interactions.invalidate(); return }
+        val trackUi = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
             type == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
             type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
-        ) {
-            val now = SystemClock.uptimeMillis()
-            val dispId = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    event.source?.window?.displayId
-                } else null
-            }.getOrNull()
-            if (dispId != null && dispId >= 0) {
-                lastUiEventByDisplay[dispId] = now
+        val record = type != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED && fgStopCallback == null &&
+            event.eventTime > ignoreUntil && eventPrefs.records(pkg)
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !record) interactions.invalidate()
+        if (!trackUi && !record) return
+        if (record) CaptureStats.received.incrementAndGet()
+        runCatching {
+            val node = event.source ?: run {
+                if (record) CaptureStats.noSource.incrementAndGet()
+                return
             }
-        }
+            if (trackUi) node.window?.displayId?.takeIf { it >= 0 }?.let { lastUiEventByDisplay[it] = SystemClock.uptimeMillis() }
+            if (record) {
+                if (readable()) interactions.observe(event, pkg, node)
+                else CaptureStats.inactive.incrementAndGet()
+            }
+        }.onFailure { if (record) CaptureStats.failed.incrementAndGet() }
     }
 
     fun quietForMs(displayId: Int = Display.DEFAULT_DISPLAY, nowMs: Long = SystemClock.uptimeMillis()): Long {
@@ -212,6 +232,7 @@ open class AkashicAccessibilityService : AccessibilityService() {
 
     fun hideForegroundBanner() {
         mainHandler.post {
+            if (fgStopCallback != null) ignoreUntil = SystemClock.uptimeMillis() + 1000L
             fgStopCallback = null
             val view = fgBannerView ?: return@post
             fgBannerView = null
@@ -297,6 +318,7 @@ open class AkashicAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         hideForegroundBanner()
         if (instance === this) instance = null
+        interactions.close()
         screenshotExecutor.shutdownNow()
         ShellStatus.notifyChanged()
         PhoneBridgeController.notifyStateChanged()

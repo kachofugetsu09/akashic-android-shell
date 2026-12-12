@@ -11,8 +11,12 @@ android {
         applicationId = "com.akashic.shell"
         minSdk = 30
         targetSdk = 36
-        versionCode = 29
-        versionName = "0.8.0"
+        versionCode = 32
+        versionName = "0.11.0"
+        // Only a personal sideload build may opt in on upgrade. Public APKs never opt users in.
+        val ownerTrial = providers.gradleProperty("ownerInteractionTrial").orNull == "true"
+        buildConfigField("boolean", "OWNER_INTERACTION_TRIAL", ownerTrial.toString())
+        if (ownerTrial) versionNameSuffix = "-owner"
     }
 
     buildFeatures {
@@ -52,4 +56,8 @@ kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

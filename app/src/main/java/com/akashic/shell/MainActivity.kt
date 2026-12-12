@@ -203,6 +203,10 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         .put("connectionLabel", ShellStatus.connection.label)
         .put("phoneUseEnabled", prefs.phoneUseEnabled)
         .put("foregroundControlEnabled", prefs.foregroundControlEnabled)
+        .put("defaultRecord", prefs.defaultRecord)
+        .put("details", prefs.details)
+        .put("captureSummary", CaptureStats.summary())
+        .put("archiveReady", prefs.serverUrl?.let { PhoneBridgeController.acceptsInteractions(it) } == true)
         .put("phoneConnected", PhoneBridgeController.connected)
         .put("phoneConnectionError", PhoneBridgeController.connectionError ?: "")
         .put("accessibilityEnabled", AkashicAccessibilityService.instance != null)
@@ -388,6 +392,38 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         prefs.setForegroundControlEnabled(enable)
         PhoneBridgeController.notifyStateChanged()
         refreshPanel()
+    }
+
+    override fun setDetails(enabled: Boolean) {
+        if (panelMode != PanelMode.SETTINGS) return
+        prefs.setDetails(enabled)
+        if (!enabled) DeviceEventBroker.withdrawDetails()
+        NotifyService.sync(this)
+        refreshPanel()
+    }
+
+    override fun setDefaultRecord(enabled: Boolean) {
+        if (panelMode != PanelMode.SETTINGS) return
+        prefs.setDefaultRecord(enabled)
+        if (!enabled) DeviceEventBroker.discardPending(null, all = false)
+        NotifyService.sync(this)
+        refreshPanel()
+    }
+
+    override fun eventApps(): String {
+        val apps = PhoneBridgeController.launcherApps(this)
+        for (i in 0 until apps.length()) {
+            val item = apps.getJSONObject(i)
+            item.put("mode", prefs.eventMode(item.getString("package")))
+        }
+        return apps.toString()
+    }
+
+    override fun setEventMode(pkg: String, mode: String) {
+        if (panelMode != PanelMode.SETTINGS || pkg == packageName || EventPrivacy.locked(pkg)) return
+        prefs.setEventMode(pkg, mode)
+        if (mode != "record") DeviceEventBroker.discardPending(pkg, all = mode == "blocked")
+        PhoneBridgeController.notifyStateChanged()
     }
 
     override fun openAccessibilitySettings() {

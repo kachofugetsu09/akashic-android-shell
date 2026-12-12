@@ -87,6 +87,7 @@ class AkashicNotificationListenerService : NotificationListenerService() {
         val liveKeys = HashSet<String>()
         for (controller in controllers) {
             val pkg = controller.packageName ?: continue
+            if (ShellPrefs(this).blocks(pkg)) continue
             val key = "$pkg:${controller.sessionToken}"
             liveKeys.add(key)
             if (!mediaCallbacks.containsKey(key)) {
@@ -117,6 +118,7 @@ class AkashicNotificationListenerService : NotificationListenerService() {
 
     private fun reportMediaController(controller: MediaController) {
         val pkg = controller.packageName ?: return
+        if (ShellPrefs(this).blocks(pkg)) return
         val pbState = controller.playbackState?.state ?: PlaybackState.STATE_NONE
         val stateLabel = when (pbState) {
             PlaybackState.STATE_PLAYING -> "playing"
@@ -137,7 +139,7 @@ class AkashicNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         val pkg = sbn.packageName ?: return
-        if (pkg == packageName) return
+        if (pkg == packageName || ShellPrefs(this).blocks(pkg)) return
         val notif = sbn.notification ?: return
         if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 

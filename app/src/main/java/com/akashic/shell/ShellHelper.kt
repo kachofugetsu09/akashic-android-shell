@@ -759,6 +759,7 @@ class AkashicShellService(private val allowedUid: Int) : IAkashicShell.Stub() {
     }
 
     private fun emitShellEvent(adapter: String, eventType: String, packageName: String, payload: JSONObject) {
+        if (EventPrivacy.locked(packageName)) return
         val sink = eventSink ?: return
         val frame = JSONObject()
             .put("adapter", adapter)
