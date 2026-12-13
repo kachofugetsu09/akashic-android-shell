@@ -485,6 +485,13 @@ object DeviceEventBroker {
         return "capturedSinceStart=${captured.get()} pending=$pending run=$runId\n    ${CaptureStats.dump()}"
     }
 
+    // An earlier build queued titles and links under the old detail switch. A new
+    // control-state grant must not release that backlog, even on a delayed reconnect.
+    private fun allowedInteraction(prefs: ShellPrefs, pkg: String, payload: JSONObject?): Boolean {
+        if (payload == null || !prefs.records(pkg)) return false
+        return !payload.optBoolean("detail") || (prefs.details && payload.optString("detail_scope") == "controls")
+    }
+
     internal fun recordInteraction(pkg: String, kind: String, payload: JSONObject, uptime: Long = SystemClock.uptimeMillis()) {
         val prefs = appContext?.let { ShellPrefs(it) } ?: return
         val server = prefs.serverUrl ?: return
@@ -492,7 +499,7 @@ object DeviceEventBroker {
         val seq = sequence.incrementAndGet()
         payload.put("run", runId).put("seq", seq).put("uptime_ms", uptime)
         writer.execute {
-            if (!prefs.records(pkg) || prefs.serverUrl != server || (payload.optBoolean("detail") && !prefs.details)) return@execute
+            if (prefs.serverUrl != server || !allowedInteraction(prefs, pkg, payload)) return@execute
             val inserted = enqueueEvent(
                 "ui2:$runId:$seq", now, "interaction", kind, "", pkg, kind,
                 payload.optString("control", payload.optString("control_id", kind)), payload, "batch", server,
@@ -713,8 +720,7 @@ object DeviceEventBroker {
                         val pkg = obj.optString("package_name")
                         val destination = obj.remove("_destination")
                         if (prefs.blocks(pkg) || (obj.optString("adapter") == "interaction" &&
-                                (!prefs.records(pkg) || destination != server ||
-                                    (obj.optJSONObject("payload")?.optBoolean("detail") == true && !prefs.details)))) {
+                                (destination != server || !allowedInteraction(prefs, pkg, obj.optJSONObject("payload"))))) {
                             discard.add(id)
                             continue
                         }
@@ -748,8 +754,8 @@ object DeviceEventBroker {
                 if (prefs.serverUrl != server || batch.any { (_, event) ->
                         val pkg = event.optString("package_name")
                         prefs.blocks(pkg) || (event.optString("adapter") == "interaction" &&
-                            (!prefs.records(pkg) || !PhoneBridgeController.acceptsInteractions(server) ||
-                                (event.optJSONObject("payload")?.optBoolean("detail") == true && !prefs.details)))
+                            (!PhoneBridgeController.acceptsInteractions(server) ||
+                                !allowedInteraction(prefs, pkg, event.optJSONObject("payload"))))
                     }) return false
                 conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode

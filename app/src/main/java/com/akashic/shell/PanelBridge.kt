@@ -22,6 +22,8 @@ interface PanelHost {
     fun setPhoneUse(enable: Boolean)
     fun setForegroundControl(enable: Boolean)
     fun setDetails(enabled: Boolean)
+    fun toggleLocalTrace()
+    fun openRecordings()
     fun setDefaultRecord(enabled: Boolean)
     fun eventApps(): String
     fun setEventMode(pkg: String, mode: String)
@@ -57,6 +59,8 @@ class PanelBridge(private val host: PanelHost) {
     @JavascriptInterface fun setPhoneUse(enable: Boolean) = post { host.setPhoneUse(enable) }
     @JavascriptInterface fun setForegroundControl(enable: Boolean) = post { host.setForegroundControl(enable) }
     @JavascriptInterface fun setDetails(enabled: Boolean) = post { host.setDetails(enabled) }
+    @JavascriptInterface fun toggleLocalTrace() = post { host.toggleLocalTrace() }
+    @JavascriptInterface fun openRecordings() = post { host.openRecordings() }
     @JavascriptInterface fun setDefaultRecord(enabled: Boolean) = post { host.setDefaultRecord(enabled) }
     @JavascriptInterface fun eventApps(): String = host.eventApps()
     @JavascriptInterface fun setEventMode(pkg: String, mode: String) = post { host.setEventMode(pkg, mode) }

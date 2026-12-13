@@ -68,17 +68,28 @@ open class AkashicAccessibilityService : AccessibilityService() {
     private fun readable() = fgStopCallback == null && SystemClock.uptimeMillis() > ignoreUntil &&
         getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false &&
         getSystemService(android.os.PowerManager::class.java)?.isInteractive == true
+    internal val localTrace by lazy { LocalTrace(this, eventPrefs, ::readable) }
     private val interactions by lazy {
-        InteractionObserver(eventPrefs, ::readable) {
+        InteractionObserver(eventPrefs, ::readable) { prefetch ->
             if (Build.VERSION.SDK_INT >= 33) {
-                getRootInActiveWindow(AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_BREADTH_FIRST)
+                getRootInActiveWindow(if (prefetch) AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_BREADTH_FIRST else 0)
             } else rootInActiveWindow
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val type = event?.eventType ?: return
-        val pkg = event.packageName?.toString() ?: return
+        // A live source can change between two binder calls. Both views use the same read.
+        val node by lazy(LazyThreadSafetyMode.NONE) {
+            if (Build.VERSION.SDK_INT >= 33 && localTrace.recording) event.getSource(0) else event.source
+        }
+        if (localTrace.recording) localTrace.observe(event) { node }
+        val pkg = event.packageName?.toString()
+        // Window changes can arrive without a source or package.
+        if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED || type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            interactions.checkWindow(pkg, event.windowId)
+        }
+        if (pkg == null) return
         if (eventPrefs.blocks(pkg)) { interactions.invalidate(); return }
         val trackUi = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
@@ -89,17 +100,21 @@ open class AkashicAccessibilityService : AccessibilityService() {
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !record) interactions.invalidate()
         if (!trackUi && !record) return
         if (record) CaptureStats.received.incrementAndGet()
-        runCatching {
-            val node = event.source ?: run {
-                if (record) CaptureStats.noSource.incrementAndGet()
-                return
-            }
-            if (trackUi) node.window?.displayId?.takeIf { it >= 0 }?.let { lastUiEventByDisplay[it] = SystemClock.uptimeMillis() }
+        try {
+            if (node == null && record) CaptureStats.noSource.incrementAndGet()
+            if (trackUi) node?.window?.displayId?.takeIf { it >= 0 }?.let { lastUiEventByDisplay[it] = SystemClock.uptimeMillis() }
             if (record) {
                 if (readable()) interactions.observe(event, pkg, node)
-                else CaptureStats.inactive.incrementAndGet()
+                else {
+                    interactions.invalidate()
+                    CaptureStats.inactive.incrementAndGet()
+                }
             }
-        }.onFailure { if (record) CaptureStats.failed.incrementAndGet() }
+        } catch (_: IllegalStateException) {
+            if (record) CaptureStats.failed.incrementAndGet()
+        } catch (_: SecurityException) {
+            if (record) CaptureStats.failed.incrementAndGet()
+        }
     }
 
     fun quietForMs(displayId: Int = Display.DEFAULT_DISPLAY, nowMs: Long = SystemClock.uptimeMillis()): Long {
@@ -161,6 +176,8 @@ open class AkashicAccessibilityService : AccessibilityService() {
     /** 在主屏顶部展示极窄提示胶囊与一键停止按钮（使用 TYPE_ACCESSIBILITY_OVERLAY，无需额外悬浮窗权限；视图与回调统一在主线程更新）。 */
     fun showForegroundBanner(label: String, onStop: () -> Unit) {
         mainHandler.post {
+            localTrace.stop("control")
+            interactions.invalidate()
             fgStopCallback = onStop
             val existing = fgBannerLabel
             if (existing != null && fgBannerView != null) {
@@ -313,9 +330,24 @@ open class AkashicAccessibilityService : AccessibilityService() {
         return ScreenFingerprint(hash = hash, nodeCount = count)
     }
 
-    override fun onInterrupt() {}
+    internal fun invalidateInteractions() {
+        interactions.invalidate()
+        localTrace.stop("policy")
+    }
+
+    override fun onInterrupt() {
+        interactions.invalidate()
+        localTrace.stop("interrupt")
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        localTrace.stop("disconnected")
+        if (instance === this) instance = null
+        return super.onUnbind(intent)
+    }
 
     override fun onDestroy() {
+        localTrace.stop("destroyed")
         hideForegroundBanner()
         if (instance === this) instance = null
         interactions.close()

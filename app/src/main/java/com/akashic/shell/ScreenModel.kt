@@ -162,7 +162,7 @@ object ScreenModel {
         scrollable: Boolean,
         registry: RefRegistry,
     ): ScreenElement {
-        val role = role(node, clickable, editable, scrollable)
+        val role = Control.role(node.className, clickable, editable, scrollable)
         val resourceId = node.viewIdResourceName.orEmpty()
         // 输入框的值会随输入变化，用提示文字而不是内容作身份；指纹用完整名称，只在输出时截断。
         val identity = if (editable) hint(node) else name
@@ -216,25 +216,6 @@ object ScreenModel {
     }
 
     private fun shown(name: String): String = if (name.length <= MAX_NAME) name else name.take(MAX_NAME - 1) + "…"
-
-    private fun role(node: AccessibilityNodeInfo, clickable: Boolean, editable: Boolean, scrollable: Boolean): String {
-        val cls = node.className?.toString()?.substringAfterLast('.')?.lowercase().orEmpty()
-        return when {
-            editable || "edittext" in cls -> "textbox"
-            "checkbox" in cls -> "checkbox"
-            "switch" in cls || "togglebutton" in cls -> "switch"
-            "radiobutton" in cls -> "radio"
-            "seekbar" in cls || "ratingbar" in cls -> "slider"
-            "numberpicker" in cls -> "picker"
-            "webview" in cls -> "webview"
-            "tab" in cls -> "tab"
-            scrollable || listOf("recyclerview", "listview", "gridview", "scrollview", "viewpager").any { it in cls } -> "list"
-            "button" in cls -> "button"
-            "image" in cls -> if (clickable) "button" else "image"
-            clickable -> "item"
-            else -> "text"
-        }
-    }
 
     private fun scrollDirections(node: AccessibilityNodeInfo): JSONArray {
         val out = JSONArray()

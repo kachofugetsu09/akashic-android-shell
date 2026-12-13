@@ -1,5 +1,6 @@
 package com.akashic.shell
 
+import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
 import android.view.Display
@@ -10,41 +11,40 @@ import org.json.JSONObject
 import org.json.JSONArray
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 
 /** Only immutable, bounded fields leave the callback. No key events or arbitrary page dumps. */
 internal class InteractionObserver(
     private val prefs: ShellPrefs,
     private val canRead: () -> Boolean,
-    private val root: () -> AccessibilityNodeInfo?,
+    private val root: (prefetch: Boolean) -> AccessibilityNodeInfo?,
 ) {
-    private val worker = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "PlayerEvidence").apply { isDaemon = true } }
+    private val worker = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "ControlStates").apply { isDaemon = true } }
         .apply { removeOnCancelPolicy = true }
-    private val generation = AtomicLong()
-    private var queued: java.util.concurrent.ScheduledFuture<*>? = null
+    private val probes = ProbeQueue { delay, task -> worker.schedule(task, delay, TimeUnit.MILLISECONDS) }
     private var lastScroll = 0L
     private var lastScrollPackage = ""
-    private var lastProbe = 0L
     private var currentApp = ""
+    private var currentWindow = -1
     private var lastAction = 0L
-    private var lastTarget: String? = null
-    private var lastChecked: Boolean? = null
-    private var lastCheckedAt = 0L
+    private val history = ControlHistory()
     private var lastEvidence: Int? = null // worker only
     private var evidenceAt = 0L
 
     fun invalidate() {
-        generation.incrementAndGet()
-        queued?.cancel(false)
-        queued = null
+        probes.invalidate()
+        currentWindow = -1
         currentApp = ""
-        lastTarget = null
+        history.clear()
         lastAction = 0L
     }
+    fun checkWindow(pkg: String?, win: Int) {
+        if (currentApp.isNotEmpty() && (pkg != currentApp || win != currentWindow)) invalidate()
+    }
+
     fun close() { invalidate(); worker.shutdownNow() }
 
     private fun safe(n: AccessibilityNodeInfo, pkg: String, win: Int) = n.packageName?.toString() == pkg &&
-        n.windowId == win && n.isVisibleToUser && !n.isEditable && !n.isPassword && n.inputType == 0 &&
+        n.windowId == win && n.isVisibleToUser && !n.isEditable && !n.isPassword && !n.isTextEntryKey && n.inputType == 0 &&
         (Build.VERSION.SDK_INT < 34 || !n.isAccessibilityDataSensitive)
 
     private fun main(n: AccessibilityNodeInfo): Boolean {
@@ -52,7 +52,25 @@ internal class InteractionObserver(
         return w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.displayId == Display.DEFAULT_DISPLAY && w.isActive
     }
 
-    fun observe(event: AccessibilityEvent, pkg: String, node: AccessibilityNodeInfo) {
+    /** A missing source permits a bare action only when the active root confirms the window. */
+    private fun withoutSource(event: AccessibilityEvent, pkg: String, kind: String) {
+        if (kind !in setOf("click", "long_click", "context_click")) return
+        CaptureStats.noSourceActions.incrementAndGet()
+        invalidate()
+        // No text, ID, inferred target or detail lookup. Exclude generic views and editable roles.
+        if (event.className?.toString() !in setOf("android.widget.Button", "android.widget.ImageButton",
+                "android.widget.Switch", "android.widget.CheckBox", "android.widget.RadioButton")) return
+        val win = event.windowId
+        val n = root(false) ?: return
+        if (!safe(n, pkg, win) || !main(n) || !canRead() || !prefs.records(pkg)) return
+        val payload = JSONObject().put("origin", "main_display").put("window_id", win)
+            .put("event_only", true)
+        CaptureStats.eventOnly.incrementAndGet()
+        DeviceEventBroker.recordInteraction(pkg, kind, payload, event.eventTime)
+    }
+
+    /** Keep each action independent of delayed, coalesced page evidence. */
+    fun observe(event: AccessibilityEvent, pkg: String, node: AccessibilityNodeInfo?) {
         val kind = when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> "click"
             AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> "long_click"
@@ -66,27 +84,54 @@ internal class InteractionObserver(
         }
         val at = event.eventTime
         val win = event.windowId
-        if (event.isPassword || !safe(node, pkg, win)) {
+        if (Build.VERSION.SDK_INT >= 33 && event.displayId > Display.DEFAULT_DISPLAY) {
+            CaptureStats.nonMain.incrementAndGet(); return
+        }
+        if (win < 0 || event.isPassword || (Build.VERSION.SDK_INT >= 34 && event.isAccessibilityDataSensitive)) {
+            CaptureStats.excluded.incrementAndGet(); return
+        }
+        if (node == null) {
+            withoutSource(event, pkg, kind)
+            return
+        }
+        if (!safe(node, pkg, win)) {
             CaptureStats.excluded.incrementAndGet(); return
         }
         if (!main(node)) { CaptureStats.nonMain.incrementAndGet(); return }
-        val entering = pkg != currentApp
-        if (entering) { invalidate(); currentApp = pkg }
+        checkWindow(pkg, win)
+        val entering = currentApp.isEmpty()
+        currentApp = pkg
+        currentWindow = win
         val action = kind in setOf("click", "selection", "long_click", "context_click")
+        if (kind == "window" || kind == "scroll") history.clear()
         if (action) lastAction = at
         val linked = lastAction.takeIf { it > 0 && at-it in 0..2500 }
         val id = EventPrivacy.resourceId(node.viewIdResourceName, pkg)
-        val detail = prefs.details && (pkg == ActionContext.BILI || pkg == ActionContext.QD || pkg == ActionContext.X)
+        val detail = prefs.details
         if (detail && (entering || action || kind == "window" || kind == "scroll" || linked != null)) {
-            requestProbe(pkg, linked, action)
+            requestProbe(pkg, win, linked, action)
         }
-        if (kind == "content") { CaptureStats.refresh.incrementAndGet(); return }
+        // State changes can arrive as a plain refresh. Compare only the same recent target.
+        val state = ControlHistory.State(if (node.isCheckable) node.isChecked else null, node.isSelected)
+        val previous = if (action || (linked != null && kind in setOf("state", "content"))) {
+            val bounds = Rect().also(node::getBoundsInScreen)
+            val key = ControlHistory.Key(win, node.hashCode(), LiveNode(node, pkg, win).role, id, bounds.left, bounds.top, bounds.right, bounds.bottom)
+            history.observe(key, state, at, action)
+        } else null
+        if (kind == "content" && previous == null) { CaptureStats.refresh.incrementAndGet(); return }
         if (kind == "scroll" && lastScrollPackage == pkg && at - lastScroll in 0..349) {
             CaptureStats.sampled.incrementAndGet(); return
         }
         val payload = JSONObject().put("origin", "main_display").put("window_id", win)
             .put("selected", node.isSelected).put("clickable", node.isClickable)
-        if (node.isCheckable) payload.put("checked", node.isChecked)
+        if (state.checked != null) payload.put("checked", state.checked)
+        if (previous != null) {
+            if (previous.checked != null && state.checked != null && previous.checked != state.checked) {
+                payload.put("previous_observed_checked", previous.checked)
+            }
+            if (previous.selected != state.selected) payload.put("previous_observed_selected", previous.selected)
+            CaptureStats.changed.incrementAndGet()
+        }
         if (id != null) payload.put("control_id", id)
         if (kind == "scroll") {
             lastScroll = at; lastScrollPackage = pkg
@@ -94,159 +139,138 @@ internal class InteractionObserver(
             if (event.fromIndex >= 0) payload.put("first_index", event.fromIndex)
             if (event.toIndex >= 0) payload.put("last_index", event.toIndex)
         } else if (kind != "window") {
-            val labels = linkedSetOf<String>()
-            val childIds = linkedSetOf<String>()
-            fun read(n: AccessibilityNodeInfo) {
-                ActionContext.label(n.contentDescription)?.let(labels::add)
-                ActionContext.label(n.text)?.let(labels::add)
-            }
-            read(node)
-            if (action && labels.isEmpty() && node.childCount in 1..6) {
-                // Direct non-interactive children only. Never take a sibling option as a selection.
-                for (i in 0 until node.childCount) {
-                    val child = node.getChild(i) ?: continue
-                    if (safe(child,pkg,win) && !child.isClickable && !child.isCheckable) {
-                        read(child)
-                        EventPrivacy.resourceId(child.viewIdResourceName, pkg)?.let(childIds::add)
-                    }
+            if (action) {
+                val start = SystemClock.uptimeMillis()
+                val target = ActionTarget.read(LiveNode(node, pkg, win), pkg, event.text) {
+                    SystemClock.uptimeMillis() - start
                 }
+                appendTarget(payload, target, id)
+            } else {
+                val labels = setOfNotNull(ActionContext.label(node.contentDescription), ActionContext.label(node.text))
+                labels.singleOrNull()?.let { payload.put("control", it) }
+                if (labels.size > 1) payload.put("ambiguous_labels", labels.size)
             }
-            if (labels.size == 1) payload.put("control", labels.first())
-            if (labels.size > 1) payload.put("ambiguous_labels", labels.size)
             ActionContext.label(node.stateDescription)?.let { payload.put("state", it) }
-            val unresolved = action && id == null && labels.size != 1
-            val mediaAction = action && pkg in ActionContext.media
-            val parentId = if (unresolved || mediaAction) {
-                val parent = node.parent?.takeIf { safe(it,pkg,win) }
-                EventPrivacy.resourceId(parent?.viewIdResourceName, pkg)
-            } else null
-            if (unresolved) {
-                // Structural hints only, not the identity of the clicked control.
-                CaptureStats.unknownTarget.incrementAndGet()
-                if (parentId != null) payload.put("parent_id", parentId)
-                if (childIds.isNotEmpty()) payload.put("child_ids", JSONArray(childIds.take(3)))
-                node.collectionItemInfo?.let { item ->
-                    if (item.rowIndex >= 0) payload.put("row_index", item.rowIndex)
-                    if (item.columnIndex >= 0) payload.put("column_index", item.columnIndex)
-                }
-            }
-            if (mediaAction) {
-                val scoped = ActionContext.timerSurface(pkg, parentId)
-                if (scoped) payload.put("timer_parent", parentId)
-                ActionContext.timer(pkg,id,scoped,labels.toList())?.let {
-                    payload.put("timer_action", it.action).put("evidence", it.source)
-                    it.minutes?.let { m -> payload.put("minutes", m) }
-                }
-            }
-            if (node.isCheckable && id != null) {
-                val key = "$pkg:$win:$id:${node.hashCode()}"
-                if (lastTarget == key && at-lastCheckedAt in 1..2500 && lastChecked != node.isChecked) {
-                    payload.put("previous_observed_checked", lastChecked)
-                    CaptureStats.changed.incrementAndGet()
-                }
-                lastTarget = key; lastChecked = node.isChecked; lastCheckedAt = at
-            }
         }
         if (!action && linked != null) payload.put("near_action_ms", linked)
-        DeviceEventBroker.recordInteraction(pkg, kind, payload, at)
+        DeviceEventBroker.recordInteraction(pkg, if (kind == "content") "state" else kind, payload, at)
     }
 
-    // One settling sample per burst. A later action supersedes a still-pending read.
-    private fun requestProbe(pkg: String, action: Long?, urgent: Boolean) {
-        val now = SystemClock.uptimeMillis()
-        if (!urgent && (queued?.isDone == false || now-lastProbe < 650)) return
-        val token = generation.incrementAndGet()
-        queued?.cancel(false)
-        lastProbe = now
+    private fun appendTarget(payload: JSONObject, target: ActionTarget, id: String?) {
+        CaptureStats.actions.incrementAndGet()
+        payload.put("role", target.role)
+        val labels = target.labels
+        if (labels.size == 1) {
+            payload.put("control", labels.single()).put("control_source", target.labelSource)
+            CaptureStats.named.incrementAndGet()
+        }
+        if (labels.size > 1) payload.put("ambiguous_labels", labels.size)
+        if (id == null && labels.size != 1) {
+            CaptureStats.unknownTarget.incrementAndGet()
+            if (target.childIds.isNotEmpty()) payload.put("child_ids", JSONArray(target.childIds.take(3)))
+        }
+        target.parentId?.let { payload.put("parent_id", it) }
+        target.containerRole?.let { payload.put("container_role", it) }
+        target.containerId?.let { if (it != target.parentId) payload.put("container_id", it) }
+        target.row?.let { payload.put("row_index", it) }
+        target.column?.let { payload.put("column_index", it) }
+        if (target.containerRole != null || target.row != null) CaptureStats.grouped.incrementAndGet()
+
+        val scoped = ActionContext.timerSurface(target.parentId)
+        if (scoped) payload.put("timer_parent", target.parentId)
+        ActionContext.timer(id, scoped, labels)?.let {
+            payload.put("timer_action", it.action).put("evidence", it.source)
+            it.minutes?.let { m -> payload.put("minutes", m) }
+        }
+    }
+
+    /** Bind delayed evidence to the original window and authorization, even during a read. */
+    private fun requestProbe(pkg: String, win: Int, action: Long?, urgent: Boolean) {
         val server = prefs.serverUrl ?: return
-        fun allowed() = generation.get() == token && prefs.serverUrl == server && prefs.details && prefs.records(pkg) && canRead()
-        queued = worker.schedule({
-            if (!allowed()) return@schedule
+        probes.request(SystemClock.uptimeMillis(), urgent) { current ->
+            fun allowed(): Boolean {
+                if (!current()) return false
+                if (prefs.serverUrl == server && prefs.details && prefs.records(pkg) && canRead()) return true
+                CaptureStats.invalidated.incrementAndGet()
+                return false
+            }
+            if (!allowed()) return@request
+            // 1. Root acquisition and traversal share the scan deadline.
             val start = SystemClock.uptimeMillis()
             CaptureStats.scans.incrementAndGet()
             try {
-                val n = root() ?: return@schedule
-                if (!safe(n,pkg,n.windowId) || !main(n)) return@schedule
-                val result = extract(n,pkg,start,action != null && start-action in 0..3000)
-                if (!allowed()) return@schedule
-                if (result.length() == 0) { CaptureStats.noEvidence.incrementAndGet(); return@schedule }
+                val n = root(true)
+                if (n == null || !safe(n, pkg, win) || !main(n)) {
+                    CaptureStats.rootRejected.incrementAndGet()
+                    return@request
+                }
+                val scan = EvidenceScan(pkg) { SystemClock.uptimeMillis() - start }
+                scan.scan(LiveNode(n, pkg, win))
+                // 2. Discard stale evidence before diagnostics, deduplication and enqueue.
+                if (!current()) return@request
+                if (!main(n)) {
+                    CaptureStats.rootRejected.incrementAndGet()
+                    return@request
+                }
+                if (!allowed()) return@request
+                CaptureStats.recordScan(scan)
+                val result = payload(scan)
+                if (result.length() == 0) { CaptureStats.noEvidence.incrementAndGet(); return@request }
                 val key = "$pkg:${n.windowId}:$result".hashCode()
                 if (key == lastEvidence && start-evidenceAt in 0..4000 && !urgent) {
-                    CaptureStats.sampled.incrementAndGet(); return@schedule
+                    CaptureStats.sampled.incrementAndGet(); return@request
                 }
+                if (!current()) return@request
                 lastEvidence = key; evidenceAt = start
-                result.put("origin","main_display").put("detail",true).put("window_id",n.windowId)
+                result.put("origin", "main_display").put("detail", true).put("detail_scope", "controls").put("window_id", n.windowId)
                 if (action != null && start-action in 0..3000) result.put("near_action_ms",action)
                 CaptureStats.contexts.incrementAndGet()
                 DeviceEventBroker.recordInteraction(pkg,"context",result,start)
-            } catch (_: RuntimeException) { CaptureStats.failed.incrementAndGet() }
+            } catch (_: IllegalStateException) { CaptureStats.failed.incrementAndGet() }
+            catch (_: SecurityException) { CaptureStats.failed.incrementAndGet() }
             finally { CaptureStats.scanMillis.addAndGet(SystemClock.uptimeMillis()-start) }
-        }, 320, TimeUnit.MILLISECONDS)
+        }
     }
 
-    private fun extract(root: AccessibilityNodeInfo, pkg: String, start: Long, afterAction: Boolean): JSONObject {
+    private inner class LiveNode(
+        private val node: AccessibilityNodeInfo, private val pkg: String, private val win: Int,
+    ) : EvidenceNode {
+        override val visible get() = node.isVisibleToUser
+        override val safe get() = safe(node, pkg, win)
+        override val resource get() = node.viewIdResourceName
+        override val className get() = node.className
+        override val scrollable get() = node.isScrollable
+        override val interactive get() = node.isClickable || node.isLongClickable || node.isCheckable ||
+            node.isScrollable || node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+        override val row get() = node.collectionItemInfo?.rowIndex?.takeIf { it >= 0 }
+        override val column get() = node.collectionItemInfo?.columnIndex?.takeIf { it >= 0 }
+        override fun parent(): LiveNode? {
+            val parent = if (Build.VERSION.SDK_INT >= 33) node.getParent(0) else node.parent
+            return parent?.let { LiveNode(it, pkg, win) }
+        }
+        override val selected get() = node.isSelected
+        override val clickable get() = node.isClickable
+        override val checked get() = if (node.isCheckable) node.isChecked else null
+        override val text get() = node.text
+        override val description get() = node.contentDescription
+        override val childCount get() = node.childCount
+        override fun child(index: Int) = node.getChild(index)?.let { LiveNode(it, pkg, win) }
+    }
+
+    private fun payload(scan: EvidenceScan): JSONObject {
         val out = JSONObject()
-        val page = ActionContext.results[pkg]
-        var resultsVisible = false
-        var feed = false
-        val headers = linkedSetOf<String>()
-        val titles = linkedSetOf<String>()
-        val posts = linkedSetOf<String>()
-        val options = linkedSetOf<Int>()
-        val nodes = ArrayDeque<AccessibilityNodeInfo>()
-        // Deep player controls often fall beyond the BFS budget. Spend at most
-        // two ID lookups inside the same deadline; never search arbitrary text.
-        if (afterAction) {
-            val targets = ActionContext.timerReadouts[pkg].orEmpty().take(1) + ActionContext.titles[pkg].orEmpty().take(1)
-            for (id in targets) {
-                if (SystemClock.uptimeMillis() - start >= 30) break
-                root.findAccessibilityNodeInfosByViewId("$pkg:id/$id").take(2).forEach { node ->
-                    if (safe(node, pkg, root.windowId)) nodes.add(node)
-                }
+        if (scan.timerSurface) out.put("timer_surface", true)
+        scan.countdown?.let { (id, seconds) -> out.put("timer_readout_id", id).put("remaining_seconds", seconds) }
+        if (scan.options.isNotEmpty()) out.put("visible_options_minutes", JSONArray(scan.options))
+        if (scan.states.isNotEmpty()) {
+            val states = JSONArray()
+            for (state in scan.states) {
+                states.put(JSONObject().put("role", state.role).put("control_id", state.id)
+                    .put("control", state.label).put("checked", state.checked).put("selected", state.selected))
             }
+            out.put("observed_controls", states)
         }
-        nodes.add(root)
-        var seen = 0
-        while (nodes.isNotEmpty()) {
-            if (seen++ >= 72 || SystemClock.uptimeMillis()-start > 45) {
-                out.put("partial", true); break
-            }
-            val n = nodes.removeFirst()
-            if (!safe(n,pkg,root.windowId)) continue
-            val id = EventPrivacy.resourceId(n.viewIdResourceName,pkg)
-            if (pkg == ActionContext.X) {
-                // Timeline evidence only; do not collect body text, handles, DMs or arbitrary URLs.
-                val label = n.contentDescription ?: n.text
-                if (label != null && label.length <= 24) when (label.toString()) {
-                    "Messages", "Direct Messages", "私信", "发私信" -> if (n.isSelected) return JSONObject()
-                    "For you", "Following", "为你推荐", "正在关注", "推荐", "关注" -> if (n.isSelected) feed = true
-                }
-                ActionContext.postId(n.text)?.let(posts::add)
-                ActionContext.postId(n.contentDescription)?.let(posts::add)
-            } else if (id != null) {
-                if (id in page?.markers.orEmpty()) resultsVisible = true
-                if (id in page?.headers.orEmpty()) ActionContext.phrase(n.text)?.let(headers::add)
-                if (id in ActionContext.titles[pkg].orEmpty()) ActionContext.phrase(n.text)?.let(titles::add)
-                if (ActionContext.timerSurface(pkg,id)) {
-                    out.put("timer_surface",true)
-                    val seconds = ActionContext.countdown(pkg,id,n.text) ?: ActionContext.countdown(pkg,id,n.contentDescription)
-                    if (seconds != null) out.put("timer_readout_id",id).put("remaining_seconds",seconds)
-                    ActionContext.timer(pkg,id,true,emptyList())?.minutes?.let(options::add)
-                }
-            }
-            for (i in 0 until n.childCount.coerceAtMost(72)) {
-                if (nodes.size + seen >= 72 || SystemClock.uptimeMillis()-start > 45) {
-                    out.put("partial",true); break
-                }
-                n.getChild(i)?.let(nodes::addLast)
-            }
-        }
-        if (out.has("partial")) CaptureStats.truncated.incrementAndGet()
-        if (resultsVisible && headers.size == 1) out.put("result_header",headers.first())
-        if (titles.isNotEmpty()) out.put("visible_titles",JSONArray(titles.take(2)))
-        if (options.isNotEmpty()) out.put("visible_options_minutes",JSONArray(options))
-        if (feed && posts.isNotEmpty()) out.put("visible_status_ids", JSONArray(posts.take(4)))
-        if (out.length() == 1 && out.has("partial")) out.remove("partial")
+        if (out.length() > 0 && (scan.nodeLimit || scan.timeLimit)) out.put("partial", true)
         return out
     }
 }

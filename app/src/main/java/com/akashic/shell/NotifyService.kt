@@ -248,7 +248,7 @@ class NotifyService : Service() {
     private fun ongoingNotification(): Notification {
         val notification = Notifications.ongoing(this, ShellStatus.connection)
         return if (prefs.defaultRecord && prefs.phoneUseEnabled) {
-            Notification.Builder.recoverBuilder(this, notification).setSubText(if (prefs.details) "操作与内容摘要同步中" else "操作记录 · 黑名单模式").build()
+            Notification.Builder.recoverBuilder(this, notification).setSubText(if (prefs.details) "操作与控件状态同步中" else "操作记录 · 黑名单模式").build()
         } else if (!notificationsEnabled && prefs.phoneUseEnabled) {
             Notification.Builder.recoverBuilder(this, notification).setContentText("后台手机控制已启用").build()
         } else notification
