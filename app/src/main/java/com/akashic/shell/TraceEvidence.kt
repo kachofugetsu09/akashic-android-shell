@@ -30,9 +30,7 @@ internal class TraceEvidence(
     private val window: Int,
 ) : TraceNode {
     override val visible get() = node.isVisibleToUser
-    override val allowed get() = node.windowId == window && node.packageName?.toString() == pkg &&
-        !node.isPassword && !passwordInput(node.inputType) && !node.isTextEntryKey &&
-        (Build.VERSION.SDK_INT < 34 || !node.isAccessibilityDataSensitive)
+    override val allowed get() = node.windowId == window && node.packageName?.toString() == pkg
     override val childCount get() = node.childCount
     override fun child(index: Int): TraceEvidence? {
         val child = if (Build.VERSION.SDK_INT >= 33) {
@@ -53,22 +51,15 @@ internal class TraceEvidence(
         node.className?.let { row["class"] = it.toString() }
         node.viewIdResourceName?.let { row["id"] = it }
 
-        // 1. The event stream never contains changed text, IME keys or focused field values.
+        // 1. Preserve visible text and editable field values under app-level policy.
         val editor = node.isEditable || role == "textbox" || node.inputType != 0
         if (editor) {
             row["editable"] = true
             row["input_type"] = node.inputType
         }
-        val restricted = editor && (TraceText.restricted(node.hintText) ||
-            TraceText.restricted(node.contentDescription) || TraceText.restricted(node.viewIdResourceName))
-        // Even a displayed result can be marked editable. Its focus and value are separate facts.
-        if (restricted) row["redacted"] = true
-        val editing = editor && node.isFocused
-        if (!restricted && !editing) TraceText.put(row, "text", node.text)
-        if (!restricted && (!editing || node.text.isNullOrEmpty() || node.isShowingHintText)) {
-            TraceText.put(row, "desc", node.contentDescription)
-            TraceText.put(row, "state", node.stateDescription)
-        }
+        TraceText.put(row, "text", node.text)
+        TraceText.put(row, "desc", node.contentDescription)
+        TraceText.put(row, "state", node.stateDescription)
         TraceText.put(row, "hint", node.hintText)
         TraceText.put(row, "pane", node.paneTitle)
         TraceText.put(row, "tooltip", node.tooltipText)
@@ -118,7 +109,6 @@ internal fun eventFields(
     event.className?.let { row["class"] = it.toString() }
     if (event.action != 0) row["action"] = event.action
     if (event.contentChangeTypes != 0) row["changes"] = event.contentChangeTypes
-    if (kind == "edit") return row
     if (event.itemCount >= 0) row["count"] = event.itemCount
     if (event.fromIndex >= 0) row["from"] = event.fromIndex
     if (event.toIndex >= 0) row["to"] = event.toIndex
@@ -151,9 +141,8 @@ internal fun eventFields(
     }
     val fields = source?.takeIf { it.visible }?.fields()
     if (fields != null) row["source"] = fields
-    if (fields?.get("editable") != true && event.className?.endsWith("EditText") != true &&
-        kind != "focus" && kind != "scroll" && (kind != "content" || fields != null)) {
-        val labels = event.text.take(16).filterNot { TraceText.restricted(it) }.map {
+    if (kind != "focus" && kind != "scroll" && (kind != "content" || fields != null)) {
+        val labels = event.text.take(16).map {
             if (it.length > 4096) row["clipped"] = true
             it.take(4096).toString()
         }

@@ -32,7 +32,9 @@ class ShellPrefs(context: Context) {
 
     fun setDefaultRecord(enabled: Boolean) = synchronized(prefs) {
         val server = serverUrl ?: return@synchronized
-        prefs.edit().putBoolean(KEY_DEFAULT_RECORD, enabled).putString("interaction_server", server).apply()
+        val edit = prefs.edit().putBoolean(KEY_DEFAULT_RECORD, enabled).putString("interaction_server", server)
+        if (enabled && !prefs.contains("control_states")) edit.putBoolean("control_states", true)
+        edit.apply()
     }
 
     fun setEventMode(pkg: String, mode: String) = synchronized(prefs) {

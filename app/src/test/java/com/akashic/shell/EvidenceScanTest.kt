@@ -9,8 +9,11 @@ class EvidenceScanTest {
         vararg children: Node?,
         val label: String? = null,
         override val description: String? = null,
+        override val hint: CharSequence? = null,
         override val safe: Boolean = true,
         override val visible: Boolean = true,
+        override val editable: Boolean = false,
+        override val focused: Boolean = false,
         override val className: String = "android.view.View",
         override val row: Int? = null,
         override val column: Int? = null,
@@ -37,59 +40,50 @@ class EvidenceScanTest {
 
     private fun scan(node: Node, elapsed: () -> Long = { 0L }) = EvidenceScan(pkg, elapsed).apply { scan(node) }
 
-    @Test fun stateWithoutIdDoesNotCopyPageTextOrReadDeniedBranches() {
-        val privateValue = Node(label = "播放", selected = true, safe = false)
-        val text = Node(label = "无关正文", checked = false)
-        val result = scan(Node(null, privateValue, text, Node(label = "暂停", selected = true)))
-        check(privateValue.textReads == 0)
+    @Test fun collectsVisibleTextsInputsAndStatesAcrossInvisibleWrappers() {
+        val crossPkg = Node(label = "别的包", selected = true, safe = false)
+        val input = Node("search_box", label = "Akashic watch", hint = "搜索", editable = true, focused = true)
+        val text = Node(label = "《神明模拟器》最新章", checked = false)
+        val wrapper = Node(null, Node(label = "暂停", selected = true), visible = false)
+        val result = scan(Node(null, crossPkg, input, text, wrapper))
+        check(crossPkg.textReads == 0)
+        check(result.texts.containsAll(listOf("Akashic watch", "《神明模拟器》最新章", "暂停")))
+        check(result.inputs.size == 1 && result.inputs.single().text == "Akashic watch" && result.inputs.single().hint == "搜索")
         check(result.states.size == 2)
-        check(result.states.first().checked == false && result.states.first().label == null)
+        check(result.states.first().checked == false && result.states.first().label == "《神明模拟器》最新章")
         check(result.states.last().selected && result.states.last().label == "暂停")
     }
 
     @Test fun budgetIncludesMissingChildrenAndRootReadTime() {
-        val wide = Node().apply { repeat(120) { items.add(null) } }
-        check(scan(wide).nodeLimit && wide.reads == 71)
+        val wide = Node().apply { repeat(300) { items.add(null) } }
+        check(scan(wide).nodeLimit && wide.reads == EvidenceScan.MAX_NODES - 1)
         val slow = Node(label = "播放", selected = true)
-        check(scan(slow) { 45 }.timeLimit && slow.textReads == 0)
+        check(scan(slow) { EvidenceScan.MAX_MS }.timeLimit && slow.textReads == 0)
     }
 
     @Test fun timerOptionsRemainSeparateFromReadouts() {
-        val menu = scan(Node("timing_list", Node("timing_stop_play_60")))
+        val menu = scan(Node("timing_list", Node("timer_preset_60")))
         check(menu.timerSurface && menu.options.single() == 60 && menu.countdown == null)
-        val timer = scan(Node("tv_timing_stop_play_clock", label = "59:58"))
-        check(timer.options.isEmpty() && timer.countdown == ("tv_timing_stop_play_clock" to 3598))
+        val timer = scan(Node("sleep_timer_clock", label = "59:58"))
+        check(timer.options.isEmpty() && timer.countdown == ("sleep_timer_clock" to 3598))
     }
 
-    @Test fun anonymousActionsFindAPassiveCaptionAndKeepGroupTextPrivate() {
-        val child = Node(description = "喜欢")
+    @Test fun actionsExtractFreeTextAndMultiLabelCards() {
+        val child = Node(description = "自定义卡片标题")
         val target = Node(null, Node(null, child), clickable = true)
-        val group = Node(label = "正文", clickable = true, row = 5)
+        val group = Node(label = "外层容器", clickable = true, row = 5)
         target.owner = group
         val item = ActionTarget.read(target, "org.example.unseen", emptyList()) { 0L }
-        check(item.labels == listOf("喜欢") && item.labelSource == "child")
+        check(item.labels == listOf("自定义卡片标题") && item.labelSource == "child")
         check(item.row == 5 && item.containerRole == "item" && group.textReads == 0)
-        val button = Node(className = "android.widget.Button", clickable = true)
-        val event = ActionTarget.read(button, "org.example.other", listOf("收藏")) { 0L }
-        check(event.role == "button" && event.labelSource == "event" && event.labels.single() == "收藏")
-        check(ActionTarget.read(button, pkg, listOf("未授权的内容")) { 0L }.labels.isEmpty())
-    }
 
-    @Test fun ambiguousActionsDoNotBorrowAnOptionOrAnUnsafeLabel() {
-        val denied = Node(label = "播放", safe = false)
-        val inner = Node(label = "收藏", clickable = true)
-        for (other in listOf(denied, inner, null)) {
-            val source = Node(null, Node(label = "分享"), other)
-            check(ActionTarget.read(source, pkg, listOf("分享")) { 0L }.labels.isEmpty())
-        }
-        check(denied.textReads == 0 && inner.textReads == 0)
-        val choices = Node(null, Node(label = "播放"), Node(label = "暂停"))
-        check(ActionTarget.read(choices, pkg, emptyList()) { 0L }.labels.size == 2)
-        val wide = Node().apply { repeat(30) { items.add(Node()) } }
-        check(ActionTarget.read(wide, pkg, emptyList()) { 0L }.labels.isEmpty() && wide.reads == 0)
-        val slow = Node(null, Node(label = "分享"), Node(label = "收藏"))
-        val partial = ActionTarget.read(slow, pkg, emptyList()) { if (slow.reads == 0) 0L else 13L }
-        check(partial.labels.isEmpty() && slow.reads == 1)
+        val button = Node(className = "android.widget.Button", clickable = true)
+        val event = ActionTarget.read(button, "org.example.other", listOf("任意自由按钮名")) { 0L }
+        check(event.role == "button" && event.labelSource == "event" && event.labels.single() == "任意自由按钮名")
+
+        val card = Node(null, Node(label = "标题"), Node(label = "副标题"), clickable = true)
+        val multi = ActionTarget.read(card, pkg, emptyList()) { 0L }
+        check(multi.labels == listOf("标题", "副标题") && multi.labelSource == "child")
     }
 
     @Test fun checkedAndSelectedChangesRequireTheSameRecentControl() {

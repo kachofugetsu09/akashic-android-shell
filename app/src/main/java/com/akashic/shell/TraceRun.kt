@@ -18,6 +18,7 @@ import java.util.zip.GZIPOutputStream
 internal class TraceRun(
     directory: File,
     val packages: Set<String>,
+    val defaultRecord: Boolean,
     private val root: (fresh: Boolean) -> AccessibilityNodeInfo?,
     private val readable: () -> Boolean,
     private val onFailure: (String) -> Unit,
@@ -25,9 +26,11 @@ internal class TraceRun(
     val started = uptimeMillis()
     private val id = UUID.randomUUID().toString()
     private val file = File(directory, "$id.jsonl.gz")
-    private val output = GZIPOutputStream(file.outputStream(), 8192, true)
+    private val output = GZIPOutputStream(file.outputStream(), 8192, false)
     private val worker = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
     private var bytes = 0
+    private var unflushedBytes = 0
+    private var lastFlushAt = started
     private var failure: String? = null
     private var frame = 0
     private var previous: TracePage? = null
@@ -45,7 +48,8 @@ internal class TraceRun(
     init {
         val header = mapOf("type" to "start", "schema" to 1, "session" to id, "origin" to "shell_local",
             "version" to BuildConfig.VERSION_NAME, "sdk" to android.os.Build.VERSION.SDK_INT,
-            "wall_ms" to System.currentTimeMillis(), "t" to started, "packages" to packages.toList())
+            "wall_ms" to System.currentTimeMillis(), "t" to started, "packages" to packages.toList(),
+            "mode" to if (defaultRecord) "blacklist" else "allowlist")
         worker.execute { write(header) }
     }
 
@@ -179,8 +183,14 @@ internal class TraceRun(
                 return
             }
             output.write(line)
-            output.flush()
             bytes += line.size
+            unflushedBytes += line.size
+            val now = uptimeMillis()
+            if (ending || unflushedBytes >= 32 * 1024 || now - lastFlushAt >= 5_000L) {
+                output.flush()
+                unflushedBytes = 0
+                lastFlushAt = now
+            }
         } catch (_: IOException) {
             failure = "write_failed"
             onFailure("write_failed")

@@ -485,11 +485,11 @@ object DeviceEventBroker {
         return "capturedSinceStart=${captured.get()} pending=$pending run=$runId\n    ${CaptureStats.dump()}"
     }
 
-    // An earlier build queued titles and links under the old detail switch. A new
-    // control-state grant must not release that backlog, even on a delayed reconnect.
+    // Accept generic control-state and page-context details when details sync is enabled.
     private fun allowedInteraction(prefs: ShellPrefs, pkg: String, payload: JSONObject?): Boolean {
         if (payload == null || !prefs.records(pkg)) return false
-        return !payload.optBoolean("detail") || (prefs.details && payload.optString("detail_scope") == "controls")
+        return !payload.optBoolean("detail") ||
+            (prefs.details && payload.optString("detail_scope") in setOf("controls", "page"))
     }
 
     internal fun recordInteraction(pkg: String, kind: String, payload: JSONObject, uptime: Long = SystemClock.uptimeMillis()) {
@@ -498,11 +498,16 @@ object DeviceEventBroker {
         val now = System.currentTimeMillis() - (SystemClock.uptimeMillis() - uptime).coerceIn(0L, 60_000L)
         val seq = sequence.incrementAndGet()
         payload.put("run", runId).put("seq", seq).put("uptime_ms", uptime)
+        val summary = payload.optString("control").ifEmpty {
+            payload.optString("text").ifEmpty {
+                payload.optString("control_id").ifEmpty { kind }
+            }
+        }
         writer.execute {
             if (prefs.serverUrl != server || !allowedInteraction(prefs, pkg, payload)) return@execute
             val inserted = enqueueEvent(
                 "ui2:$runId:$seq", now, "interaction", kind, "", pkg, kind,
-                payload.optString("control", payload.optString("control_id", kind)), payload, "batch", server,
+                summary, payload, "batch", server,
             )
             if (!inserted) { CaptureStats.failed.incrementAndGet(); return@execute }
             captured.incrementAndGet()

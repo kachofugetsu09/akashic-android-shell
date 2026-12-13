@@ -22,9 +22,13 @@ class EventPrivacyTest {
         check(EventPrivacy.mode(p, emptySet(), setOf(p), false) == "record")
         check(EventPrivacy.mode(p, setOf(p), setOf(p), false) == "blocked")
     }
-    @Test fun noFreeText() {
-        listOf("123456", "会议资料", "定时关闭：会议资料", "https://example.org", "").forEach { check(EventPrivacy.caption(it) == null) }
-        listOf("定时关闭", "30分钟", "00:20:00", "暂停").forEach { check(EventPrivacy.caption(it) == it) }
+    @Test fun appLevelTextAndResourceIds() {
+        check(EventPrivacy.caption("") == null)
+        check(EventPrivacy.caption("   ") == null)
+        for (text in listOf("定时关闭", "30分钟", "00:20:00", "暂停", "任意按钮名称", "验证码 123456", "https://example.org")) {
+            check(EventPrivacy.caption(text) == text)
+        }
+        check(EventPrivacy.cleanText("a".repeat(300), 160)?.length == 160)
         check(EventPrivacy.resourceId("other:id/button", "reader") == null)
         check(EventPrivacy.resourceId("reader:id/timer_button", "reader") == "timer_button")
     }

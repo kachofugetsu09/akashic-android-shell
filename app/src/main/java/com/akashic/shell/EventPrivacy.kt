@@ -21,11 +21,18 @@ internal object EventPrivacy {
         else -> "normal"
     }
 
-    // Never serialize arbitrary text, even for a selected app. Only these whole control
-    // captions and bounded durations are meaningful without surrounding screen content.
-    private val caption = Regex("(?:定时(?:关闭|停止|播放|关机)?|关闭定时|取消定时|睡眠定时器|播放|暂停|停止|继续|开启|打开|关闭|取消|确定|确认|完成|保存|删除|启用|停用|稍后提醒|本章结束|播完本章|播完本集|[1-9][0-9]{0,2}\\s*(?:分钟|小时|分|章|集|min|minutes?)|[0-5]?[0-9]:[0-5][0-9](?::[0-5][0-9])?|sleep timer|timer|play|pause|stop|cancel|save|done|ok)", RegexOption.IGNORE_CASE)
-    fun caption(value: CharSequence?): String? = value?.takeIf { it.length in 1..32 }
-        ?.toString()?.trim()?.takeIf { caption.matches(it) }
+    // App-level policy controls collection. Normalize visible control text without keyword redaction.
+    fun cleanText(value: CharSequence?, maxLen: Int = 256): String? {
+        if (value == null) return null
+        val text = value.toString().trim()
+        if (text.isEmpty()) return null
+        if (text.length <= maxLen) return text
+        var end = maxLen
+        if (text[end - 1].isHighSurrogate()) end--
+        return text.substring(0, end)
+    }
+
+    fun caption(value: CharSequence?): String? = cleanText(value, 160)
 
     private val resource = Regex("[A-Za-z_][A-Za-z_0-9]{0,63}")
     fun resourceId(value: String?, pkg: String): String? = value?.takeIf {

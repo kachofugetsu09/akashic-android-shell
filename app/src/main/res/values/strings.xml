@@ -3,6 +3,6 @@
     <string name="app_name">Akashic</string>
     <string name="shortcut_settings">设置</string>
     <string name="shortcut_settings_long">Akashic 设置</string>
-    <string name="accessibility_service_desc">供 Akashic 读取控件、辅助操作手机。启用操作记录后，按本机应用事件设置记录主屏操作并同步至所选服务器。手动开启本地回放后，还会在手机保存授权应用的可见界面文字。</string>
+    <string name="accessibility_service_desc">供 Akashic 读取控件、辅助操作手机。启用全局行为采集后，按应用黑名单记录主屏操作、输入与页面可见上下文并同步至所选服务器。</string>
     <string name="trace_overlay">Akashic 记录中 · 停止</string>
 </resources>

@@ -408,6 +408,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         val trace = AkashicAccessibilityService.instance?.localTrace ?: return openAccessibilitySettings()
         if (trace.recording) return trace.stop("user")
         if (trace.saving || !prefs.phoneUseEnabled) return
+        val defaultRecord = prefs.defaultRecord
         val apps = PhoneBridgeController.launcherApps(this)
         val packages = buildSet {
             for (i in 0 until apps.length()) {
@@ -415,18 +416,18 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
                 if (prefs.records(pkg)) add(pkg)
             }
         }
-        if (packages.isEmpty()) {
-            Toast.makeText(this, "请先在管理中选择记录操作，或开启黑名单模式", Toast.LENGTH_LONG).show()
+        if (!defaultRecord && packages.isEmpty()) {
+            Toast.makeText(this, "请先在管理中选择记录操作，或开启全局行为采集", Toast.LENGTH_LONG).show()
             return
         }
-        val scope = if (prefs.defaultRecord) "黑名单外" else "已授权的"
+        val scope = if (defaultRecord) "黑名单外全部应用" else "已授权的 ${packages.size} 个应用"
         AlertDialog.Builder(this).setTitle("开始本地回放记录？")
-            .setMessage("记录${scope} ${packages.size} 个应用的主屏操作与可见文字，可能包含消息和输入结果。仅存本机，需手动导出。请避开凭证页面。点红色按钮可停止，锁屏或 15 分钟后自动结束。")
+            .setMessage("记录${scope}的主屏操作、输入与可见文字。仅存本机，需手动导出。点红色按钮可停止，锁屏或 15 分钟后自动结束。")
             .setNegativeButton("取消", null)
             .setPositiveButton("开始记录") { _, _ ->
                 if (panelMode == PanelMode.SETTINGS && AkashicAccessibilityService.instance?.localTrace === trace &&
-                    !trace.recording && !trace.saving && packages.all(prefs::records)) {
-                    trace.start(packages)
+                    !trace.recording && !trace.saving && prefs.defaultRecord == defaultRecord && packages.all(prefs::records)) {
+                    trace.start(packages, defaultRecord)
                     refreshPanel()
                 }
             }.show()

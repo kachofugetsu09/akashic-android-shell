@@ -69,7 +69,7 @@ internal object CaptureStats {
 
 internal object ArchivePolicy {
     const val MAX_AGE = 24L * 3600 * 1000
-    const val MAX_BYTES = 2048 // serialized bytes per row; 1000 rows < 2 MiB (excl SQLite pages)
+    const val MAX_BYTES = 16384 // serialized bytes per row; bounded by 1000-row outbox and 24h expiry
     fun activeReceipt(status: String?) = when (status) {
         "stored", "duplicate" -> true
         "rejected", "conflict" -> false

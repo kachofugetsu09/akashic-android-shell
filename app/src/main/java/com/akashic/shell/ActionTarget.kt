@@ -13,7 +13,7 @@ internal data class ActionTarget(
     val column: Int?,
 ) {
     companion object {
-        /** Use a control's own words, then a single event caption or a complete passive subtree. */
+        /** Read a control's own labels, event text, and passive child labels within a small budget. */
         fun read(node: EvidenceNode, pkg: String, eventText: List<CharSequence>, elapsed: () -> Long): ActionTarget {
             val labels = linkedSetOf<String>()
             val childIds = linkedSetOf<String>()
@@ -22,23 +22,25 @@ internal data class ActionTarget(
                 ActionContext.label(n.text)?.let(labels::add)
             }
 
-            // 1. Never inspect sibling text or pick one option out of an interactive group.
+            // 1. Read the control's own text/description first, then fallback to event text or passive children.
             readLabels(node)
             var source = "node"
-            if (labels.isEmpty() && node.childCount == 0 && eventText.size == 1) {
-                ActionContext.label(eventText.single())?.let(labels::add)
-                source = "event"
+            if (labels.isEmpty() && eventText.isNotEmpty()) {
+                for (t in eventText.take(6)) {
+                    ActionContext.label(t)?.let(labels::add)
+                }
+                if (labels.isNotEmpty()) source = "event"
             }
-            var remaining = 6
+            var remaining = 12
             fun visit(n: EvidenceNode, depth: Int): Boolean {
                 if (n.childCount == 0) return true
-                if (depth == 0 || n.childCount > remaining) return false
+                if (depth == 0) return true
                 for (i in 0 until n.childCount) {
-                    if (remaining == 0 || elapsed() >= 12) return false
+                    if (remaining == 0 || elapsed() >= 20 || labels.size >= 6) return false
                     remaining--
-                    val child = n.child(i) ?: return false
-                    if (!child.visible) continue
-                    if (!child.safe || child.interactive) return false
+                    val child = n.child(i) ?: continue
+                    if (!child.visible || !child.safe) continue
+                    if (child.interactive) continue
                     readLabels(child)
                     EventPrivacy.resourceId(child.resource, pkg)?.let(childIds::add)
                     if (!visit(child, depth - 1)) return false
@@ -47,10 +49,10 @@ internal data class ActionTarget(
             }
             if (labels.isEmpty()) {
                 source = "child"
-                if (!visit(node, 2)) labels.clear()
+                visit(node, 3)
             }
 
-            // 2. Attribute list position and the nearest actionable group without borrowing its label.
+            // 2. Attribute list position and the nearest actionable group.
             var row = node.row
             var column = node.column
             var parentId: String? = null
@@ -58,7 +60,7 @@ internal data class ActionTarget(
             var containerRole: String? = null
             var current = node
             for (level in 1..3) {
-                if (elapsed() >= 12) break
+                if (elapsed() >= 20) break
                 val parent = current.parent() ?: break
                 if (!parent.safe) break
                 val id = EventPrivacy.resourceId(parent.resource, pkg)
@@ -74,7 +76,7 @@ internal data class ActionTarget(
                 if (parent.role == "list" || (containerRole != null && row != null)) break
                 current = parent
             }
-            return ActionTarget(node.role, labels.toList(), source.takeIf { labels.size == 1 },
+            return ActionTarget(node.role, labels.toList(), source.takeIf { labels.isNotEmpty() },
                 childIds, parentId, containerRole, containerId, row, column)
         }
     }

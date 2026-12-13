@@ -240,30 +240,30 @@
     <h2>应用事件</h2>
     <div class="card" id="event-policy">
       <div class="row">
-        <div class="text"><div class="title">操作记录与屏蔽</div><div class="sub" id="archive-status"></div></div>
+        <div class="text"><div class="title">应用黑名单管理</div><div class="sub" id="archive-status"></div></div>
         <button type="button" class="small" id="event-toggle" aria-controls="event-options" aria-expanded="false">管理</button>
       </div>
       <div class="row">
-        <div class="text"><div class="title">黑名单模式</div><div class="sub">默认记录普通应用，包括新安装的应用。飞书等工作应用始终屏蔽。</div></div>
-        <label class="switch"><input id="event-default" type="checkbox" aria-label="黑名单模式"><span></span></label>
+        <div class="text"><div class="title">全局行为采集（黑名单模式）</div><div class="sub">默认记录黑名单外全部应用的主屏操作、输入与页面上下文，新装应用自动纳入。飞书等工作应用始终屏蔽。</div></div>
+        <label class="switch"><input id="event-default" type="checkbox" aria-label="全局行为采集"><span></span></label>
       </div>
       <div id="event-options" hidden>
         <div class="row"><div class="text">
-          <div class="sub">记录主屏点击、滚动、控件角色与标识、有限动作名称、列表位置和可观察的状态变化，同步到当前服务器。不记录输入框或截图。关闭黑名单模式后恢复逐应用授权。</div>
-          <div class="sub" style="margin-top:8px">「屏蔽事件」拦截该应用的事件并清除待发记录，不删除已上传数据。混用应用无法区分工作场景，请手动屏蔽。</div>
+          <div class="sub">按应用粒度控制采集与屏蔽。关闭全局采集后，仅记录下方设为「记录操作」的应用。</div>
+          <div class="sub" style="margin-top:8px">「屏蔽事件」拦截该应用的全部事件并清除待发队列，不删除已上传数据。</div>
           <input type="text" id="event-search" aria-label="查找应用" placeholder="搜索应用或包名">
         </div></div>
         <div id="event-apps"></div>
       </div>
       <div class="row">
-        <div class="text"><div class="title">补充控件状态</div><div class="sub">同步已授权应用的选中、勾选、定时选项和倒计时等状态，不上传整页文字。</div></div>
-        <label class="switch"><input id="event-details" type="checkbox" aria-label="补充控件状态"><span></span></label>
+        <div class="text"><div class="title">同步页面上下文</div><div class="sub">增量同步已授权应用的页面可见文字、输入框内容与控件状态到服务端。</div></div>
+        <label class="switch"><input id="event-details" type="checkbox" aria-label="同步页面上下文"><span></span></label>
       </div>
       <div class="row">
         <div class="text">
           <div class="title">本地操作回放</div>
           <div class="sub" id="trace-state" role="status"></div>
-          <div class="sub">沿用应用事件权限。本机保存操作和页面文字，可能含消息。锁屏或满 15 分钟停止。</div>
+          <div class="sub">沿用应用黑名单。本机保存完整操作与页面帧，供离线导出调试。锁屏或满 15 分钟停止。</div>
         </div>
         <button type="button" class="small" id="trace-toggle">开始记录</button>
       </div>

@@ -95,7 +95,7 @@ open class AkashicAccessibilityService : AccessibilityService() {
             type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
             type == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
             type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
-        val record = type != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED && fgStopCallback == null &&
+        val record = fgStopCallback == null &&
             event.eventTime > ignoreUntil && eventPrefs.records(pkg)
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !record) interactions.invalidate()
         if (!trackUi && !record) return

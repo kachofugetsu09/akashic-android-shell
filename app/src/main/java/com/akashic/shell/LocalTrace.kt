@@ -52,16 +52,22 @@ internal class LocalTrace(
     @Volatile var status = ""
         private set
     private val windows get() = service.windows
+    private var receiverRegistered = false
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) { stop("screen_off") }
     }
 
-    private fun allows(session: TraceRun, pkg: String) = pkg in session.packages && prefs.records(pkg)
+    private fun allows(session: TraceRun, pkg: String) =
+        prefs.records(pkg) && (session.defaultRecord || pkg in session.packages)
 
     /** Require a visible, tappable stop control before accepting any event. */
-    fun start(packages: Set<String>) {
-        check(!recording && !saving && packages.isNotEmpty() && packages.all(prefs::records))
+    fun start(packages: Set<String>, defaultRecord: Boolean = prefs.defaultRecord) {
+        check(!recording && !saving && (defaultRecord || packages.isNotEmpty()) && packages.all(prefs::records))
         if (!readable()) { status = "请解锁屏幕并结束前台操控后再试"; return }
+        val info = service.serviceInfo ?: run {
+            status = "无障碍服务尚未就绪"
+            return
+        }
         val button = object : Button(service) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                 // Outside DOWN is only a time marker. Let Button handle its own clicks normally.
@@ -81,30 +87,30 @@ internal class LocalTrace(
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH, PixelFormat.TRANSLUCENT,
         ).apply { gravity = Gravity.TOP or Gravity.END }
-        val wm = service.getSystemService(WindowManager::class.java)
-        wm.addView(button, params)
-        indicator = button
-        service.registerReceiver(screen, IntentFilter(Intent.ACTION_SCREEN_OFF))
         try {
+            val wm = service.getSystemService(WindowManager::class.java)
+            wm.addView(button, params)
+            indicator = button
+            service.registerReceiver(screen, IntentFilter(Intent.ACTION_SCREEN_OFF))
+            receiverRegistered = true
             lateinit var session: TraceRun
             val directory = traceDirectory(service)
             if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Cannot create trace folder")
-            session = TraceRun(directory, packages, ::activeRoot, readable) { reason ->
+            session = TraceRun(directory, packages, defaultRecord, ::activeRoot, readable) { reason ->
                 main.post { if (run === session) stop(reason) }
             }
             // Save the service configuration so ordinary phone control keeps its own cadence.
-            val info = service.serviceInfo
             oldTimeout = info.notificationTimeout
             oldEvents = info.eventTypes
             info.notificationTimeout = 0
             info.eventTypes = oldEvents or AccessibilityEvent.TYPE_VIEW_FOCUSED
             service.serviceInfo = info
             run = session
-            status = "本地记录中 · ${packages.size} 个应用"
+            status = if (defaultRecord) "本地记录中 · 黑名单外全部应用" else "本地记录中 · ${packages.size} 个应用"
             main.postDelayed(timeout, 15 * 60_000L)
-        } catch (_: IOException) {
+        } catch (_: Throwable) {
             removeIndicator()
-            status = "无法创建记录文件"
+            status = "无法启动本地记录"
         }
     }
 
@@ -166,8 +172,11 @@ internal class LocalTrace(
     private fun removeIndicator() {
         main.removeCallbacks(timeout)
         main.removeCallbacks(checkWindow)
-        service.unregisterReceiver(screen)
-        indicator?.let { service.getSystemService(WindowManager::class.java).removeView(it) }
+        if (receiverRegistered) {
+            receiverRegistered = false
+            runCatching { service.unregisterReceiver(screen) }
+        }
+        indicator?.let { runCatching { service.getSystemService(WindowManager::class.java).removeView(it) } }
         indicator = null
     }
 
@@ -205,7 +214,6 @@ internal class LocalTrace(
             }
             return
         }
-        if (event.isPassword || (Build.VERSION.SDK_INT >= 34 && event.isAccessibilityDataSensitive)) return
         // A dialog's background can keep reporting newer updates in the very same package.
         val conflict = session.active?.window?.let { it != event.windowId } == true
         val inactive = conflict && windows.any { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&

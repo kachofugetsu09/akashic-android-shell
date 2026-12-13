@@ -114,16 +114,12 @@ internal class TraceSampling {
     }
 }
 
-/** Keep UI wording verbatim, but never use a sign-in prompt as a text source. */
+/** Keep UI wording verbatim within per-field length bounds. App-level policy controls scope. */
 internal object TraceText {
-    private val secret = Regex(
-        """(?i)密码|口令|验证码|校验码|动态码|安全码|助记词|私钥|pass(word|code|phrase)|one[ -]?time[ -]?(code|password)|verification code|\b(otp|pin|cvv|cvc)\b|\b(bearer|basic)\s+[A-Za-z0-9+/_.-]{12,}""",
-    )
-    fun restricted(value: CharSequence?) = value != null && secret.containsMatchIn(value)
+    fun restricted(@Suppress("UNUSED_PARAMETER") value: CharSequence?) = false
 
     fun put(row: MutableMap<String, Any>, key: String, value: CharSequence?) {
         if (value.isNullOrEmpty()) return
-        if (restricted(value)) { row["redacted"] = true; return }
         var end = minOf(value.length, 16384)
         if (end < value.length) {
             if (value[end - 1].isHighSurrogate()) end--

@@ -68,11 +68,11 @@ class TracePageTest {
         assertTrue(reads.early("click", 1453, entering = false, age = 800))
     }
 
-    @Test fun sensitiveHintsAndUnicodeAtTheSizeLimit() {
+    @Test fun preservesTextWithoutRedactionAndClipsUnicodeAtTheSizeLimit() {
         val page = TracePage.read(Node("验证码 123456", children = listOf(
             Node("a".repeat(16383) + "🌙"), Node("a".repeat(16382) + "🌙"),
         ))) { false }
-        assertFalse(page.nodes[0].containsKey("text"))
+        assertEquals("验证码 123456", page.nodes[0]["text"])
         assertEquals("a".repeat(16383), page.nodes[1]["text"])
         assertTrue((page.nodes[2]["text"] as String).endsWith("🌙"))
         assertEquals(1, page.omissions["clipped"])
