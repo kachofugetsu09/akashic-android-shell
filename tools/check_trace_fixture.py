@@ -13,10 +13,16 @@ def check(recording, truth):
     trace = Trace(recording)
     require(trace.end and trace.end["reason"] in {"user", "screen_off", "locked"}, "session did not finish")
     actions = []
+    previous = -1
     for line in truth.read_text(encoding="utf-8").splitlines():
         time, fact = line.split("\t", 1)
-        if trace.start["t"] <= int(time) <= trace.end["t"]:
-            actions.append((int(time), *fact.partition(" ")[::2]))
+        # The fixture appends across boots, but Android uptime restarts at zero.
+        stamp = int(time)
+        if fact == "start" and stamp < previous:
+            actions.clear()
+        previous = stamp
+        if trace.start["t"] <= stamp <= trace.end["t"]:
+            actions.append((stamp, *fact.partition(" ")[::2]))
     # 1. Gesture times come from the target app, with no access to collector output.
     downs = [int(value) for _, kind, value in actions if kind == "down"]
     touches = [e for e in trace.rows if e.get("kind") == "touch"]

@@ -118,6 +118,22 @@ class TraceTest(unittest.TestCase):
         self.assertEqual({"content": [2]}, action["nearby"])
         self.assertEqual([], action["following_frames"])
 
+    def test_stale_source_and_later_box_are_distinct_observations(self):
+        old = button("0", "Waiting")
+        new = button("0", "Done")
+        trace = Trace(self.archive(
+            event(1, 2, "touch"), event(2, 4, "content", source=old, source_at=6),
+            frame(1, 2, 7, [new]), event(3, 10, "window", 2),
+            frame(2, 3, 12, [button("0", "Other window")], 2),
+            event(4, 15, "touch"), event(5, 16, "content", source=old),
+            frame(3, 5, 18, [new, button("1", "Ambiguous")]),
+            event(6, 22, "touch"), frame(4, 6, 25, [button("0", "Later input")])))
+        first, second, third = [r for r in trace.timeline(actions_only=True) if "seq" in r]
+        self.assertEqual("Waiting", first["source_updates"][0]["text"])
+        self.assertEqual([{"seq": 2, "frame": 1, "path": "0", "text": "Done"}], first["frame_updates"])
+        self.assertNotIn("frame_updates", second)
+        self.assertNotIn("frame_updates", third)
+
     def test_late_read_cannot_replace_an_earlier_callback_or_name_its_target(self):
         previous = button("0", "Next")
         trace = Trace(self.archive(

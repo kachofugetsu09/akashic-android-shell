@@ -108,6 +108,7 @@ python3 tools/ui_trace.py "$TRACE" > "$out/events.jsonl"
 
 - 先读 `--actions`。每条点击或未配对的触摸带应用、窗口、相对时间和证据引用。`near_touch` 为同一片段内最近的未配对按下时间所对应的事件号，最多相距 1.5 秒。`nearby` 列出附近的焦点、编辑、滚动等回调号，`source_updates` 保留两帧之间短暂出现的状态。关联到下一次输入、离开、切换应用或回调后 3 秒为止。它们只是时间邻近。
 - 区分回调自带的 `event_updates` 与实时读取的 `source_updates`。事件发生后 UI 仍在变化。`source_at` 是读取来源返回的开机毫秒数，紧凑视图用相对时间 `source_ms`。读数跨过下次触摸或应用切换时，`late_sources` 列出相应的内容回调号，不把这些值写进前一步的 `source_updates`。可用 `--event` 查看保留的原值及 `source_after_boundary`。若旧记录没有读取时间，只能标出回调本身已经晚到的情况。
+- 读取到的控件状态可能滞后。`frame_updates` 单独列出后续完整帧中同一窗口片段、同一位置、类型和资源 ID 唯一匹配时观察到的不同字段，附原回调号、帧号和路径。列表可能复用控件，不能据此认定是同一条内容。
 - 查看 `--timeline` 补充页面新文字和没有点击的变化。默认视图保留每条已存事件、缺口和按节点路径计算的页面变化。`not_observed` 也可能源于截断或列表复用。`--event N` 按 `seq` 查具体回调，`--frame N` 按 `frame` 展开完整采样，包括重复文字、位置、资源 ID 和可用动作。
 - `before_omissions` 表示先前帧不完整，`earlier_frame` 可回查同一片段、上次滚动后最近的未截断采样。旧帧只供核对，不替换当前动作目标。`gaps` 和 `partial_frames` 指出附近读取失败或只读到部分内容的情况。
 - `event_labels` 来自回调，`source` 是读取来源时的状态。`before_control` 是按类型、边界、可用 ID 或唯一文字匹配的先前控件。`inside` 和 `siblings` 分开表示子树和同组文字。滚动后还没有新帧、同名歧义、文字冲突都不强选目标。`same_box_after` 是同一路径、类型、ID 和边界之后的状态。`seen_again` 标出后来其他窗口里复现的完整文字及位置，`exact=false` 表示它嵌在较长的描述里。

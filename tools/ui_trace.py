@@ -327,7 +327,37 @@ class Trace:
                 out["seen_again"] = repeated
         if details and (click or event["kind"] == "touch"):
             out.update(self.nearby_signals(anchor, cutoff))
+            changes = self.frame_updates(out.get("source_updates", []), observed)
+            if changes:
+                out["frame_updates"] = changes
         return out
+
+    def frame_updates(self, updates, observed):
+        """Show when a later scan disagrees with a source read at the same screen position."""
+        # 1. Use only the last complete observation within each window segment and input interval.
+        latest = {}
+        for number in observed:
+            frame = self.frames[number]
+            if not partial(frame):
+                latest[frame["segment"]] = frame
+
+        # 2. Keep the original read. A reused box can show another item after a scroll.
+        changes = []
+        for update in updates:
+            row = self.events[update["seq"]]
+            source = row["source"]
+            frame = latest.get(row["segment"])
+            if not frame or frame["t"] < row.get("source_at", row["seen"]) or "bounds" not in source:
+                continue
+            matches = [n for n in frame["nodes"]
+                       if all(n.get(k) == source.get(k) for k in ("bounds", "class", "id"))]
+            if len(matches) != 1:
+                continue
+            node = matches[0]
+            changed = {k: node[k] for k in FACTS if k in node and node[k] != source.get(k)}
+            if changed:
+                changes.append({"seq": row["seq"], "frame": frame["frame"], "path": node["path"], **changed})
+        return changes
 
     def observations(self, package, start, cutoff):
         """Preserve failed and partial reads beside the action that overlaps them."""
