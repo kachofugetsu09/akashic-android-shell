@@ -15,6 +15,36 @@ class ShellPrefs(context: Context) {
     val notificationAsked: Boolean get() = prefs.getBoolean(KEY_ASKED, false)
     val phoneUseEnabled: Boolean get() = prefs.getBoolean(KEY_PHONE_USE, true)
     val foregroundControlEnabled: Boolean get() = prefs.getBoolean(KEY_FOREGROUND_CONTROL, true)
+    private val blocked get() = prefs.getStringSet("blocked_event_apps", emptySet()).orEmpty()
+    private val recorded get() = prefs.getStringSet("interaction_apps", emptySet()).orEmpty()
+    private val ownPackage = context.packageName
+    private val bound get() = serverUrl?.let { it == prefs.getString("interaction_server", null) } == true
+    val defaultRecord get() = bound && prefs.getBoolean(KEY_DEFAULT_RECORD, false)
+    val hasEventScope get() = bound && (defaultRecord || recorded.isNotEmpty())
+    val details get() = bound && prefs.getBoolean("control_states", false)
+    fun setDetails(enabled: Boolean) = synchronized(prefs) {
+        if (bound) prefs.edit().putBoolean("control_states", enabled).apply()
+    }
+    val blockedCount get() = blocked.size
+    fun eventMode(pkg: String) = EventPrivacy.mode(pkg, blocked, recorded, defaultRecord)
+    fun blocks(pkg: String) = EventPrivacy.blocked(pkg, blocked)
+    fun records(pkg: String) = phoneUseEnabled && bound && pkg != ownPackage && eventMode(pkg) == "record"
+
+    fun setDefaultRecord(enabled: Boolean) = synchronized(prefs) {
+        val server = serverUrl ?: return@synchronized
+        val edit = prefs.edit().putBoolean(KEY_DEFAULT_RECORD, enabled).putString("interaction_server", server)
+        if (enabled && !prefs.contains("control_states")) edit.putBoolean("control_states", true)
+        edit.apply()
+    }
+
+    fun setEventMode(pkg: String, mode: String) = synchronized(prefs) {
+        if (pkg.isBlank() || EventPrivacy.locked(pkg) || mode !in setOf("blocked", "normal", "record")) return@synchronized
+        if (defaultRecord && mode == "normal") return@synchronized
+        prefs.edit().putStringSet("blocked_event_apps", if (mode == "blocked") blocked + pkg else blocked - pkg)
+            .putStringSet("interaction_apps", if (mode == "blocked") recorded - pkg else if (defaultRecord) recorded else if (mode == "record") recorded + pkg else recorded - pkg)
+            .putString("interaction_server", serverUrl).apply()
+    }
+
     val adbPaired: Boolean get() = prefs.getBoolean(KEY_ADB_PAIRED, false)
     val lastAdbConnectPort: Int get() = prefs.getInt(KEY_ADB_PORT, 0)
     val navHandleAssistEnabled: Boolean get() = prefs.getBoolean(KEY_NAV_HANDLE_ASSIST, false)
@@ -23,7 +53,7 @@ class ShellPrefs(context: Context) {
     // Activity 与 Service 共用同一个 SharedPreferences 锁，切换地址与保存进度不能交错。
     fun selectServer(url: String, autoConnect: Boolean) = synchronized(prefs) {
         val edit = prefs.edit().putString(KEY_SERVER, url).putBoolean(KEY_AUTO_CONNECT, autoConnect)
-        if (url != serverUrl) edit.remove(KEY_CURSOR)
+        if (url != serverUrl) edit.remove(KEY_CURSOR).remove("player_details").remove("control_states").putBoolean(KEY_DEFAULT_RECORD, false).remove("interaction_apps").remove("interaction_server")
         check(edit.commit()) { "服务器地址保存失败" }
     }
 
@@ -81,6 +111,7 @@ class ShellPrefs(context: Context) {
     }
 
     private companion object {
+        const val KEY_DEFAULT_RECORD = "default_record"
         const val KEY_AUTO_CONNECT = "auto_connect"
         const val KEY_SERVER = "server_url"
         const val KEY_CURSOR = "notification_sequences"

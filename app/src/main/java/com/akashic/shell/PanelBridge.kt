@@ -21,6 +21,12 @@ interface PanelHost {
     fun setNotifications(enable: Boolean)
     fun setPhoneUse(enable: Boolean)
     fun setForegroundControl(enable: Boolean)
+    fun setDetails(enabled: Boolean)
+    fun toggleLocalTrace()
+    fun openRecordings()
+    fun setDefaultRecord(enabled: Boolean)
+    fun eventApps(): String
+    fun setEventMode(pkg: String, mode: String)
     fun openAccessibilitySettings()
     fun openWirelessDebuggingSettings()
     fun openNotificationListenerSettings()
@@ -35,6 +41,9 @@ class PanelBridge(private val host: PanelHost) {
     private val main = Handler(Looper.getMainLooper())
 
     @JavascriptInterface fun state(): String = host.panelState()
+    // Local settings only. Query on the bridge thread, never from Activity.refreshPanel().
+    @JavascriptInterface fun pendingInteractions(): String =
+        runCatching { DeviceEventBroker.pendingInteractions()?.toString() }.getOrNull() ?: "—"
     @JavascriptInterface fun connect(address: String, autoConnect: Boolean) = post { host.connect(address, autoConnect) }
     @JavascriptInterface fun setAutoConnect(enabled: Boolean) = post { host.setAutoConnect(enabled) }
     @JavascriptInterface fun finishSetup() = post { host.finishSetup() }
@@ -49,6 +58,12 @@ class PanelBridge(private val host: PanelHost) {
     @JavascriptInterface fun setNotifications(enable: Boolean) = post { host.setNotifications(enable) }
     @JavascriptInterface fun setPhoneUse(enable: Boolean) = post { host.setPhoneUse(enable) }
     @JavascriptInterface fun setForegroundControl(enable: Boolean) = post { host.setForegroundControl(enable) }
+    @JavascriptInterface fun setDetails(enabled: Boolean) = post { host.setDetails(enabled) }
+    @JavascriptInterface fun toggleLocalTrace() = post { host.toggleLocalTrace() }
+    @JavascriptInterface fun openRecordings() = post { host.openRecordings() }
+    @JavascriptInterface fun setDefaultRecord(enabled: Boolean) = post { host.setDefaultRecord(enabled) }
+    @JavascriptInterface fun eventApps(): String = host.eventApps()
+    @JavascriptInterface fun setEventMode(pkg: String, mode: String) = post { host.setEventMode(pkg, mode) }
     @JavascriptInterface fun openAccessibilitySettings() = post { host.openAccessibilitySettings() }
     @JavascriptInterface fun openWirelessDebuggingSettings() = post { host.openWirelessDebuggingSettings() }
     @JavascriptInterface fun openNotificationListenerSettings() = post { host.openNotificationListenerSettings() }

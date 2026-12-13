@@ -3,6 +3,7 @@ package com.akashic.shell
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.AppOpsManager
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
@@ -40,6 +41,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
     private lateinit var root: FrameLayout
     private lateinit var panel: WebView
     private lateinit var pipView: AgentPipView
+    private val recordings = TraceFiles(this)
     private var remote: WebView? = null
     @Volatile private var panelMode: PanelMode? = null
     @Volatile private var offlineReason = ""
@@ -203,6 +205,14 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
         .put("connectionLabel", ShellStatus.connection.label)
         .put("phoneUseEnabled", prefs.phoneUseEnabled)
         .put("foregroundControlEnabled", prefs.foregroundControlEnabled)
+        .put("defaultRecord", prefs.defaultRecord)
+        .put("details", prefs.details)
+        .put("hasEventScope", prefs.hasEventScope)
+        .put("traceActive", AkashicAccessibilityService.instance?.localTrace?.recording == true)
+        .put("traceSaving", AkashicAccessibilityService.instance?.localTrace?.saving == true)
+        .put("traceStatus", AkashicAccessibilityService.instance?.localTrace?.status.orEmpty())
+        .put("captureSummary", CaptureStats.summary())
+        .put("archiveReady", prefs.serverUrl?.let { PhoneBridgeController.acceptsInteractions(it) } == true)
         .put("phoneConnected", PhoneBridgeController.connected)
         .put("phoneConnectionError", PhoneBridgeController.connectionError ?: "")
         .put("accessibilityEnabled", AkashicAccessibilityService.instance != null)
@@ -271,6 +281,7 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
             val changed = prefs.serverUrl != server
             prefs.selectServer(server, autoConnect)
             if (changed) {
+                AkashicAccessibilityService.instance?.invalidateInteractions()
                 resetRemote()
                 NotifyService.reconnect(this)
             }
@@ -380,12 +391,92 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
 
     override fun setPhoneUse(enable: Boolean) {
         prefs.setPhoneUseEnabled(enable)
+        if (!enable) AkashicAccessibilityService.instance?.invalidateInteractions()
         NotifyService.sync(this)
         refreshPanel()
     }
 
     override fun setForegroundControl(enable: Boolean) {
         prefs.setForegroundControlEnabled(enable)
+        PhoneBridgeController.notifyStateChanged()
+        refreshPanel()
+    }
+
+    /** Only the local settings panel may offer a recording, with the current application rules. */
+    override fun toggleLocalTrace() {
+        if (panelMode != PanelMode.SETTINGS || !hasWindowFocus()) return
+        val trace = AkashicAccessibilityService.instance?.localTrace ?: return openAccessibilitySettings()
+        if (trace.recording) return trace.stop("user")
+        if (trace.saving || !prefs.phoneUseEnabled) return
+        val defaultRecord = prefs.defaultRecord
+        val apps = PhoneBridgeController.launcherApps(this)
+        val packages = buildSet {
+            for (i in 0 until apps.length()) {
+                val pkg = apps.getJSONObject(i).getString("package")
+                if (prefs.records(pkg)) add(pkg)
+            }
+        }
+        if (!defaultRecord && packages.isEmpty()) {
+            Toast.makeText(this, "请先在管理中选择记录操作，或开启全局行为采集", Toast.LENGTH_LONG).show()
+            return
+        }
+        val scope = if (defaultRecord) "黑名单外全部应用" else "已授权的 ${packages.size} 个应用"
+        AlertDialog.Builder(this).setTitle("开始本地回放记录？")
+            .setMessage("记录${scope}的主屏操作、输入与可见文字。仅存本机，需手动导出。点红色按钮可停止，锁屏或 15 分钟后自动结束。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("开始记录") { _, _ ->
+                if (panelMode == PanelMode.SETTINGS && AkashicAccessibilityService.instance?.localTrace === trace &&
+                    !trace.recording && !trace.saving && prefs.defaultRecord == defaultRecord && packages.all(prefs::records)) {
+                    trace.start(packages, defaultRecord)
+                    refreshPanel()
+                }
+            }.show()
+    }
+
+    override fun openRecordings() {
+        if (panelMode != PanelMode.SETTINGS || !hasWindowFocus()) return
+        val trace = AkashicAccessibilityService.instance?.localTrace
+        if (trace?.recording != true && trace?.saving != true) recordings.show()
+    }
+
+    override fun setDetails(enabled: Boolean) {
+        if (panelMode != PanelMode.SETTINGS) return
+        prefs.setDetails(enabled)
+        if (!enabled) {
+            AkashicAccessibilityService.instance?.invalidateInteractions()
+            DeviceEventBroker.withdrawDetails()
+        }
+        NotifyService.sync(this)
+        refreshPanel()
+    }
+
+    override fun setDefaultRecord(enabled: Boolean) {
+        if (panelMode != PanelMode.SETTINGS) return
+        prefs.setDefaultRecord(enabled)
+        AkashicAccessibilityService.instance?.invalidateInteractions()
+        if (!enabled) {
+            DeviceEventBroker.discardPending(null, all = false)
+        }
+        NotifyService.sync(this)
+        refreshPanel()
+    }
+
+    override fun eventApps(): String {
+        val apps = PhoneBridgeController.launcherApps(this)
+        for (i in 0 until apps.length()) {
+            val item = apps.getJSONObject(i)
+            item.put("mode", prefs.eventMode(item.getString("package")))
+        }
+        return apps.toString()
+    }
+
+    override fun setEventMode(pkg: String, mode: String) {
+        if (panelMode != PanelMode.SETTINGS || pkg == packageName || EventPrivacy.locked(pkg)) return
+        prefs.setEventMode(pkg, mode)
+        AkashicAccessibilityService.instance?.invalidateInteractions()
+        if (mode != "record") {
+            DeviceEventBroker.discardPending(pkg, all = mode == "blocked")
+        }
         PhoneBridgeController.notifyStateChanged()
         refreshPanel()
     }
@@ -494,6 +585,10 @@ class MainActivity : Activity(), RemoteHost, PanelHost {
 
     @Deprecated("Activity result API needs AndroidX; the framework callback is enough here.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == TraceFiles.EXPORT) {
+            if (resultCode == RESULT_OK) data?.data?.let { recordings.save(it, background) }
+            return
+        }
         if (requestCode != REQUEST_FILES) return super.onActivityResult(requestCode, resultCode, data)
         val callback = fileCallback ?: return
         fileCallback = null
